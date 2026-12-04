@@ -33,13 +33,19 @@ typedef struct { VkFormat vf; uint8_t expand_rgb, alpha_one; } VkFmt;
 static VkFormat depth24_stencil8(void) {
     static VkFormat f;
     if (!f) {
+        extern int g_game_is_la;
+        extern bool g_gpu_integrated;
         const char *e = ENV("LARECOMP_VK_D24");
         VkFormatProperties p;
         vkGetPhysicalDeviceFormatProperties(g_vk.phys, VK_FORMAT_D24_UNORM_S8_UINT, &p);
         VkFormatFeatureFlags want = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
                                     VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
                                     VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
-        bool ok = (p.optimalTilingFeatures & want) == want && !(e && !atoi(e));
+        // Reversed-Z open-world rendering (e.g. PLA near=0.1, far=6000) loses far-plane precision in 24-bit UNORM,
+        // causing distant mountains/terrain to Z-fight and tear; discrete GPUs use 32-bit float depth unless D24 is forced.
+        bool force_d24 = e && atoi(e) != 0;
+        bool want_d32 = (!e && !g_game_is_la && !g_gpu_integrated) || (e && !atoi(e));
+        bool ok = !want_d32 && (p.optimalTilingFeatures & want) == want && (force_d24 || !(!g_game_is_la && !g_gpu_integrated));
         f = ok ? VK_FORMAT_D24_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT;
         LOG("[vk] depth24 stencil8: %s\n", ok ? "D24_UNORM_S8_UINT" : "D32_SFLOAT_S8_UINT");
     }
@@ -1713,6 +1719,7 @@ void vk_sampler_settings(double ratio) {
     static int off = -1;
     if (off < 0) off = ENV("LARECOMP_NO_LOD_BIAS") != NULL;
     float bias = off || !(ratio > 0 && ratio < 1) ? 0 : fmaxf(-2.0f, roundf((float)log2(ratio) * 2) / 2);
+    if (!off && g_settings.aniso16) bias = fmaxf(-2.0f, bias - 0.5f);
     if (bias == samp_bias && g_settings.aniso16 == samp_high) return;
     LOG("[vk] samplers: mip bias %.1f, texture filtering %s\n", bias, g_settings.aniso16 ? "high" : "game's");
     samp_bias = bias, samp_high = g_settings.aniso16;

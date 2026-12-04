@@ -176,11 +176,10 @@ bool widescreen_ui_pane_partial(const float *u, uint64_t size) {
 static bool ui_text_draw(const float *u, uint64_t size) {
     if (!u || size != 128) return false;
     if (u[12] != 0 || u[13] != 0 || u[14] != 0 || u[15] != 1) return false;  // (affine: no 3D view-projection)
-    if (u[1] != 0 || u[2] != 0 || u[4] != 0 || u[6] != 0 || u[8] != 0 || u[9] != 0) return false;  // (unrotated, flat)
-    // the same scale in the 1920x1080 layout's units, both ways (either sign: a mirrored icon - the ride selector's
-    // left arrow is its right one flipped - is HUD too; it was left out of the box, a lone arrow at the window's
-    // right edge at 32:9, test of 2026-11-12)
-    float sx = fabsf(u[0]) * 960, sy = fabsf(u[5]) * 540;
+    if (u[2] != 0 || u[6] != 0 || u[8] != 0 || u[9] != 0) return false;  // (flat 2D UI; allow in-plane rotation)
+    // the same scale in the 1920x1080 layout's units, both ways (either sign / rotation: a mirrored icon or tilted
+    // label is HUD too; before, rotated text failed and stretched horizontally on ultrawide)
+    float sx = hypotf(u[0], u[1]) * 960, sy = hypotf(u[4], u[5]) * 540;
     return sx > 0.05f && sx < 20 && fabsf(sx - sy) < 1e-3f * sx;
 }
 bool widescreen_ui_boxed(const float *u, uint64_t size) {

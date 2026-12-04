@@ -826,19 +826,28 @@ static void *mem_find(const void *buf, size_t blen, const void *pat, size_t plen
     return NULL;
 }
 
+static void pla_draw_distance_values(const char **poke_rad, const char **npc_rad, const char **tree_vis) {
+    *poke_rad = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "150" :
+                (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "75" : "40";
+    *npc_rad  = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "150" :
+                (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "80" : "60";
+    *tree_vis = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "800" :
+                (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "450" : "200";
+}
+
 static void pla_patch_field_cfg_range(uint8_t *dst, uint64_t size, uint64_t off, uint64_t f_start, uint64_t f_size) {
     if (!f_start || !f_size) return;
     if (off + size <= f_start || off >= f_start + f_size) return;
 
-    const char *poke_rad = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "150" :
-                           (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "100" : "40";
-    const char *npc_rad  = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "150" :
-                           (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "100" : "60";
-    const char *tree_vis = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "800" :
-                           (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "500" : "200";
-    uint32_t len_poke = (g_settings.draw_distance == DRAW_DISTANCE_STANDARD) ? 2 : 3;
-    uint32_t len_npc  = (g_settings.draw_distance == DRAW_DISTANCE_STANDARD) ? 2 : 3;
-    uint32_t len_tree = 3;
+    const char *poke_rad, *npc_rad, *tree_vis;
+    pla_draw_distance_values(&poke_rad, &npc_rad, &tree_vis);
+    uint32_t len_poke = (uint32_t)strlen(poke_rad);
+    uint32_t len_npc  = (uint32_t)strlen(npc_rad);
+    uint32_t len_tree = (uint32_t)strlen(tree_vis);
+    char poke_buf[4] = {0}, npc_buf[4] = {0}, tree_buf[4] = {0};
+    memcpy(poke_buf, poke_rad, len_poke);
+    memcpy(npc_buf, npc_rad, len_npc);
+    memcpy(tree_buf, tree_vis, len_tree);
 
     struct PatchEntry {
         uint64_t file_offset;
@@ -846,11 +855,11 @@ static void pla_patch_field_cfg_range(uint8_t *dst, uint64_t size, uint64_t off,
         size_t len;
     } p[] = {
         { 152, &len_poke, 4 },
-        { 156, poke_rad, (len_poke == 2) ? 2 : 4 },
+        { 156, poke_buf, 4 },
         { 280, &len_npc, 4 },
-        { 284, npc_rad, (len_npc == 2) ? 2 : 4 },
+        { 284, npc_buf, 4 },
         { 1624, &len_tree, 4 },
-        { 1628, tree_vis, 4 }
+        { 1628, tree_buf, 4 }
     };
 
     for (size_t i = 0; i < sizeof(p) / sizeof(p[0]); i++) {
@@ -864,8 +873,8 @@ static void pla_patch_field_cfg_range(uint8_t *dst, uint64_t size, uint64_t off,
     }
     if (!g_field_cfg_patched_log) {
         g_field_cfg_patched_log = true;
-        LOG("[draw-distance] applied native C %s draw distance preset to field_common_config.bin (NPC/Poke: %s, Tree: %s)\n",
-            g_draw_distances[g_settings.draw_distance], poke_rad, tree_vis);
+        LOG("[draw-distance] applied native C %s draw distance preset to field_common_config.bin (NPC/Poke: %s/%s, Tree: %s)\n",
+            g_draw_distances[g_settings.draw_distance], npc_rad, poke_rad, tree_vis);
     }
 }
 
@@ -875,31 +884,28 @@ static void pla_draw_distance_filter(uint8_t *dst, uint64_t size, uint64_t off) 
 
     if (g_field_cfg_off) pla_patch_field_cfg_range(dst, size, off, g_field_cfg_off, g_field_cfg_size);
     if (g_field_cfg_ov_off) pla_patch_field_cfg_range(dst, size, off, g_field_cfg_ov_off, g_field_cfg_ov_size);
+    if (g_field_cfg_off && (!ov_n || off < ov[0].start || g_field_cfg_ov_off)) return;
 
     if (size >= 180 + 24) {
         const char *sig1 = "kArea00NpcPokeLoadRadius";
         uint8_t *p1 = (uint8_t *)mem_find(dst, (size_t)size, sig1, strlen(sig1));
         if (p1 && (size_t)(p1 - dst) >= 28) {
-            const char *poke_rad = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "150" :
-                                   (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "100" : "40";
-            const char *npc_rad  = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "150" :
-                                   (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "100" : "60";
-            const char *tree_vis = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "800" :
-                                   (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "500" : "200";
-            uint32_t len_poke = (g_settings.draw_distance == DRAW_DISTANCE_STANDARD) ? 2 : 3;
-            uint32_t len_npc  = (g_settings.draw_distance == DRAW_DISTANCE_STANDARD) ? 2 : 3;
-            uint32_t len_tree = 3;
+            const char *poke_rad, *npc_rad, *tree_vis;
+            pla_draw_distance_values(&poke_rad, &npc_rad, &tree_vis);
+            uint32_t len_poke = (uint32_t)strlen(poke_rad);
+            uint32_t len_npc  = (uint32_t)strlen(npc_rad);
+            uint32_t len_tree = (uint32_t)strlen(tree_vis);
 
             memcpy(p1 - 28, &len_poke, 4);
             memset(p1 - 24, 0, 4);
-            memcpy(p1 - 24, poke_rad, strlen(poke_rad));
+            memcpy(p1 - 24, poke_rad, len_poke);
 
             const char *sig2 = "kArea00NpcLoadRadius";
             uint8_t *p2 = (uint8_t *)mem_find(dst, (size_t)size, sig2, strlen(sig2));
             if (p2 && (size_t)(p2 - dst) >= 28) {
                 memcpy(p2 - 28, &len_npc, 4);
                 memset(p2 - 24, 0, 4);
-                memcpy(p2 - 24, npc_rad, strlen(npc_rad));
+                memcpy(p2 - 24, npc_rad, len_npc);
             }
 
             const char *sig3 = "kTreeVisibleDistance";
@@ -907,13 +913,13 @@ static void pla_draw_distance_filter(uint8_t *dst, uint64_t size, uint64_t off) 
             if (p3 && (size_t)(p3 - dst) >= 36) {
                 memcpy(p3 - 36, &len_tree, 4);
                 memset(p3 - 32, 0, 4);
-                memcpy(p3 - 32, tree_vis, strlen(tree_vis));
+                memcpy(p3 - 32, tree_vis, len_tree);
             }
 
             if (!g_field_cfg_patched_log) {
                 g_field_cfg_patched_log = true;
-                LOG("[draw-distance] applied native C %s draw distance preset to field_common_config.bin (NPC/Poke: %s, Tree: %s)\n",
-                    g_draw_distances[g_settings.draw_distance], poke_rad, tree_vis);
+                LOG("[draw-distance] applied native C %s draw distance preset to field_common_config.bin (NPC/Poke: %s/%s, Tree: %s)\n",
+                    g_draw_distances[g_settings.draw_distance], npc_rad, poke_rad, tree_vis);
             }
         }
     }
@@ -922,16 +928,12 @@ static void pla_draw_distance_filter(uint8_t *dst, uint64_t size, uint64_t off) 
 void pla_draw_distance_apply_live(void) {
     if (g_settings.draw_distance < 0 || g_settings.draw_distance >= N_DRAW_DISTANCES) return;
 
-    const char *poke_rad = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "150" :
-                           (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "100" : "40";
-    const char *npc_rad  = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "150" :
-                           (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "100" : "60";
-    const char *tree_vis = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "800" :
-                           (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "500" : "200";
+    const char *poke_rad, *npc_rad, *tree_vis;
+    pla_draw_distance_values(&poke_rad, &npc_rad, &tree_vis);
 
-    uint32_t len_poke = (g_settings.draw_distance == DRAW_DISTANCE_STANDARD) ? 2 : 3;
-    uint32_t len_npc  = (g_settings.draw_distance == DRAW_DISTANCE_STANDARD) ? 2 : 3;
-    uint32_t len_tree = 3;
+    uint32_t len_poke = (uint32_t)strlen(poke_rad);
+    uint32_t len_npc  = (uint32_t)strlen(npc_rad);
+    uint32_t len_tree = (uint32_t)strlen(tree_vis);
 
     extern int kernel_data_regions(uint64_t *addr, uint64_t *size, int max);
     uint64_t ra[64], rs[64];

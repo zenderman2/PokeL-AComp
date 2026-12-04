@@ -1885,7 +1885,12 @@ static void probe_check(Probe *p) {
 
 static void black_probe(TexBackend *b, const void *tex, uint64_t frame) {
     static int on = -1;
-    if (on < 0) { const char *e = ENV("LARECOMP_BLACK_PROBE"); on = !e || atoi(e) != 0; }
+    if (on < 0) {
+        const char *e = ENV("LARECOMP_BLACK_PROBE");
+        // Default: sample every 4th frame (keeps screen_watch & freeze detection working with 75% fewer pipeline stalls);
+        // LARECOMP_BLACK_PROBE=1 forces every frame, =0 disables it completely.
+        on = e ? (atoi(e) != 0 ? 1 : 0) : 2;
+    }
     if (!on || !b->image || (b->aspect & VK_IMAGE_ASPECT_COLOR_BIT) == 0) return;
     uint64_t done = vk_completed_seq();
     for (int i = 0; i < 4; i++) {  // (in frame order: the oldest first)
@@ -1896,6 +1901,7 @@ static void black_probe(TexBackend *b, const void *tex, uint64_t frame) {
         probe_check(q);
         q->used = false;
     }
+    if (on == 2 && (frame & 3)) return;
     Probe *p = NULL;
     for (int k = 0; k < 4 && !p; k++) if (!probes[k].used) p = &probes[k];
     if (!p) return;
@@ -1917,19 +1923,26 @@ static void black_probe(TexBackend *b, const void *tex, uint64_t frame) {
         p->map = info.pMappedData;
         vk_image_init_layout(cb, p->img, VK_IMAGE_ASPECT_COLOR_BIT);
     }
-    VkMemoryBarrier2 mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2, .srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                           .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT, .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-                           .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT};
-    VkDependencyInfo di = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb};
-    rec_CmdPipelineBarrier2(cb, &di);
+    VkMemoryBarrier2 mb1 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                            .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                            .srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT,
+                            .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                            .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT};
+    VkDependencyInfo di1 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb1};
+    rec_CmdPipelineBarrier2(cb, &di1);
     VkImageBlit bl = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                       .srcOffsets = {{0, 0, 0}, {(int32_t)b->width, (int32_t)b->height, 1}},
                       .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {32, 18, 1}}};
     rec_CmdBlitImage(cb, b->image, VK_IMAGE_LAYOUT_GENERAL, p->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl, VK_FILTER_LINEAR);
-    rec_CmdPipelineBarrier2(cb, &di);
+    VkMemoryBarrier2 mb2 = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                            .srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                            .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                            .dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT,
+                            .dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT};
+    VkDependencyInfo di2 = {.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1, .pMemoryBarriers = &mb2};
+    rec_CmdPipelineBarrier2(cb, &di2);
     VkBufferImageCopy rg = {.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {32, 18, 1}};
     rec_CmdCopyImageToBuffer(cb, p->img, VK_IMAGE_LAYOUT_GENERAL, p->buf, 1, &rg);
-    rec_CmdPipelineBarrier2(cb, &di);
     p->used = true, p->seq = vk_pending_seq(), p->frame = frame, p->tex = tex;
     p->w = b->width, p->h = b->height, p->fmt = (uint32_t)b->format;
 }

@@ -5403,16 +5403,24 @@ static void gfast_prepare(VkCommandBuffer cb) {
 // ranges it can reach are copied here, once per submission per set of ranges - the draws of a frame share their
 // instance / bone / light buffers. Loads only: a graphics store still goes to the heap, so nothing is copied back
 // except after a storing draw (its graphics atomics wrote this copy, gfast_finish_gfx).
-static uint64_t gfx_sig, gfx_seq = ~0ull, gfx_gen;
-static int gfx_n;                          // (the map that is in gfast_buf now: what a fill left there)
+// (the copies in and out of gfast_buf: cached per submission / XFB epoch across the 32 MB buffer so draws sharing
+// different storage buffers don't split the render pass and flush on every draw)
+#define GFX_CACHE_MAX 64
+static struct { uint64_t lo, hi, off; } gfx_cache[GFX_CACHE_MAX];
+static int gfx_cache_n, gfx_want_cache_n;
+static uint64_t gfx_cursor, gfx_want_cursor;
+static uint64_t gfx_seq = ~0ull, gfx_gen;
+static bool gfx_invalidated, gfx_need_pre_barrier;
+static VkBufferCopy gfx_cur_cp[GMAP_MAX];  // the active draw's ranges in gfast_buf (for gfast_gfx_back)
+static int gfx_cur_n;
 static VkBufferCopy gfx_back[GMAP_MAX];    // the bound buffers' own bytes, gfast_buf -> heap (after a storing draw)
 static int gfx_back_n;
 static bool gfx_active;                    // (this draw reads through the copy: it filled it, or found it filled)
 static unsigned gfx_stat_copied, gfx_stat_skip, gfx_stat_reason[4], gfx_stat_invalid;  // (debug: LARECOMP_LOG_GFAST)
 
 // The heap changed under the copy (transform feedback wrote into it): the next draw's ranges are copied again, whatever
-// the signature says. Not a gfast_gen bump - that one also invalidates the compute path's fill, which has its own copy.
-static void gfx_fill_invalid(void) { gfx_sig = 0, gfx_seq = ~0ull; gfx_stat_invalid++; }
+// the cache says. Not a gfast_gen bump - that one also invalidates the compute path's fill, which has its own copy.
+static void gfx_fill_invalid(void) { gfx_invalidated = true; gfx_stat_invalid++; }
 
 // (the copies in and out of gfast_buf, ordered against the shader reads that follow and the atomic writes that
 // precede. A full barrier here is a pipeline flush, and a pass of many small draws pays it once per draw: PLA's 64x64
@@ -5434,8 +5442,6 @@ static void gfx_dep(VkCommandBuffer cb, VkPipelineStageFlags2 src_stage, VkAcces
 // AMD need not, and validation flags them.
 static VkBufferCopy gfx_cp[GMAP_MAX];  // the map that fills gfast_buf: what a fill copied, and where
 static int gfx_cp_n;                   // (copies computed but not yet recorded by gfast_gfx_emit)
-static uint64_t gfx_want_sig, gfx_want_seq, gfx_want_gen;
-static int gfx_want_n;
 
 static void gfast_gfx_want_stat(int reason) {  // (debug, LARECOMP_LOG_GFAST: is the fill skipped, and if not, why)
     static int on = -1;
@@ -5452,6 +5458,7 @@ static bool gfast_gfx_want(uint32_t stages) {
     memset(gmap_tab, 0, sizeof gmap_tab);
     gfx_active = false;
     gfx_cp_n = 0;
+    gfx_cur_n = 0;
     if (!maxwell_gmem_fast_gfx || (!gmem_buf && !gc_lazy) || gmem_lo) return false;
     gfast_info();
     struct { uint64_t lo, hi; } r[2 * GMAP_MAX];
@@ -5477,34 +5484,76 @@ static bool gfast_gfx_want(uint32_t stages) {
         else r[m++] = r[i];
     }
     if (m > GMAP_MAX) return false;  // (more ranges than the table holds: the heap as before)
-    uint64_t sig = 1469598103934665603ull;
-    for (int i = 0; i < m; i++) { sig = (sig ^ r[i].lo) * 1099511628211ull; sig = (sig ^ r[i].hi) * 1099511628211ull; }
     uint64_t seq = vk_pending_seq();
-    uint64_t off = 0;
-    VkBufferCopy cp[GMAP_MAX];  // (built aside: a failure below must leave the map that is in gfast_buf untouched)
-    // (the table is built on every call, not only when the ranges are new: stage_set copies it into the draw's
-    // descriptor set, so skipping that left the table empty and every gmem read of the second draw in a submission went
-    // back to the heap - which is the common case, since the draws of a frame share their buffers. Only the copy of the
-    // ranges into gfast_buf is skipped, below.)
+    int reason = 0;
+    if (seq != gfx_seq || gfx_gen != gfast_gen || gfx_invalidated) {
+        reason = seq != gfx_seq ? 1 : gfx_gen != gfast_gen ? 2 : 3;
+        gfx_cache_n = 0;
+        if (seq != gfx_seq || gfx_gen != gfast_gen) {
+            if (seq == gfx_seq && gfx_cursor > 0) gfx_need_pre_barrier = true;
+            else gfx_need_pre_barrier = false;
+            gfx_cursor = 0;
+        }
+        gfx_seq = seq;
+        gfx_gen = gfast_gen;
+        gfx_invalidated = false;
+    }
+    int hit_idx[GMAP_MAX];
+    uint64_t miss_bytes = 0;
+    int miss_count = 0;
+    for (int i = 0; i < m; i++) {
+        hit_idx[i] = -1;
+        for (int c = 0; c < gfx_cache_n; c++) {
+            if (gfx_cache[c].lo <= r[i].lo && r[i].hi <= gfx_cache[c].hi) { hit_idx[i] = c; break; }
+        }
+        if (hit_idx[i] < 0) {
+            uint64_t len = r[i].hi - r[i].lo;
+            miss_bytes += (len + 255) & ~255ull;
+            miss_count++;
+        }
+    }
+    if (miss_count > 0 && (gfx_cursor + miss_bytes > GFAST_SIZE || gfx_cache_n + miss_count > GFX_CACHE_MAX)) {
+        gfx_cache_n = 0;
+        gfx_cursor = 0;
+        gfx_need_pre_barrier = true;
+        miss_bytes = 0;
+        miss_count = m;
+        for (int i = 0; i < m; i++) {
+            hit_idx[i] = -1;
+            miss_bytes += ((r[i].hi - r[i].lo) + 255) & ~255ull;
+        }
+        if (miss_bytes > GFAST_SIZE) return false;
+    }
+    uint64_t cursor = gfx_cursor;
+    int add_n = 0;
     for (int i = 0; i < m; i++) {
         uint64_t len = r[i].hi - r[i].lo;
-        if (off + len > GFAST_SIZE) return false;
-        cp[i] = (VkBufferCopy){r[i].lo, off, len};
+        uint64_t off;
+        if (hit_idx[i] >= 0) {
+            int c = hit_idx[i];
+            off = gfx_cache[c].off + (r[i].lo - gfx_cache[c].lo);
+        } else {
+            off = cursor;
+            cursor += (len + 255) & ~255ull;
+            gfx_cp[gfx_cp_n++] = (VkBufferCopy){r[i].lo, off, len};
+            gfx_cache[gfx_cache_n + add_n] = (typeof(gfx_cache[0])){r[i].lo, r[i].hi, off};
+            add_n++;
+        }
+        gfx_cur_cp[i] = (VkBufferCopy){r[i].lo, off, len};
         gmap_tab[i * 4 + 0] = (uint32_t)r[i].lo;
         gmap_tab[i * 4 + 1] = (uint32_t)len;
         gmap_tab[i * 4 + 2] = (uint32_t)(off >> 2);
-        off += (len + 255) & ~255ull;
     }
+    gfx_cur_n = m;
     gmap_tab[GMAP_MAX * 4] = (uint32_t)m;
     gfx_active = true;  // (this draw reads through the copy: it fills it, or finds these ranges already there)
-    if (sig == gfx_sig && seq == gfx_seq && gfx_gen == gfast_gen && m == gfx_n) {
+    if (!gfx_cp_n) {
         gfast_gfx_want_stat(-1);
-        return false;  // (the same ranges are already in gfast_buf from an earlier draw of this submission: only the copy is skipped)
+        return false;  // (all ranges are already in gfast_buf from earlier draws of this submission: copy skipped)
     }
-    gfast_gfx_want_stat(sig != gfx_sig ? 0 : seq != gfx_seq ? 1 : gfx_gen != gfast_gen ? 2 : 3);
-    memcpy(gfx_cp, cp, sizeof(VkBufferCopy) * (size_t)m);  // (committed only now: gfast_gfx_back reads the map back)
-    gfx_cp_n = m;
-    gfx_want_sig = sig, gfx_want_seq = seq, gfx_want_gen = gfast_gen, gfx_want_n = m;
+    gfast_gfx_want_stat(reason);
+    gfx_want_cursor = cursor;
+    gfx_want_cache_n = gfx_cache_n + add_n;
     return true;
 }
 
@@ -5516,17 +5565,23 @@ static void gfast_gfx_emit(VkCommandBuffer cb) {
         static int n;
         if (n++ < 8) LOG("[vk] gfast: copy recorded inside a render pass (bug)\n");
     }
+    if (gfx_need_pre_barrier) {
+        gfx_dep(cb, GFX_SHADERS, VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+                VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT);
+        gfx_need_pre_barrier = false;
+    }
     gmem_copy(cb, gfast_buf, gfx_cp, gfx_cp_n, false);
     gfx_dep(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, GFX_SHADERS,
             VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);  // (write too: an atomic reads the copy)
-    gfx_sig = gfx_want_sig, gfx_seq = gfx_want_seq, gfx_gen = gfx_want_gen, gfx_n = gfx_want_n;
+    gfx_cursor = gfx_want_cursor;
+    gfx_cache_n = gfx_want_cache_n;
     gfx_cp_n = 0;
 }
 
 // A storing draw's own bytes, to the heap when its pass ends. Computed here, at the draw that stores, and not in
 // want(): by the time the copy back runs, want() has already installed the next draw's map, and a skipped fill leaves
-// the previous map in place - the same ranges, but not necessarily the entries this draw's atomics wrote. gfx_cp /
-// gfx_n describe what is in gfast_buf at this draw, which is exactly what the atomics wrote into.
+// the previous map in place - the same ranges, but not necessarily the entries this draw's atomics wrote. gfx_cur_cp /
+// gfx_cur_n describe what is in gfast_buf for this draw, which is exactly what the atomics wrote into.
 static void gfast_gfx_back(uint32_t stages) {
     gfx_back_n = 0;
     for (int st = 0; st < 2 && gfx_back_n < GMAP_MAX; st++) {  // (each bound buffer's exact bytes: the gaps are not ours)
@@ -5535,9 +5590,9 @@ static void gfast_gfx_back(uint32_t stages) {
             uint64_t a = sbufs(st)[i].addr, sz = sbufs(st)[i].size;
             if (!a || !sz || a < gwin_base || a - gwin_base + sz > (gc_lazy ? gmem_heap_size() : gmem_size)) continue;
             uint64_t h = a - gwin_base;
-            for (int j = 0; j < gfx_n; j++)
-                if (h >= gfx_cp[j].srcOffset && h + sz <= gfx_cp[j].srcOffset + gfx_cp[j].size) {
-                    gfx_back[gfx_back_n++] = (VkBufferCopy){gfx_cp[j].dstOffset + (h - gfx_cp[j].srcOffset), h, sz};
+            for (int j = 0; j < gfx_cur_n; j++)
+                if (h >= gfx_cur_cp[j].srcOffset && h + sz <= gfx_cur_cp[j].srcOffset + gfx_cur_cp[j].size) {
+                    gfx_back[gfx_back_n++] = (VkBufferCopy){gfx_cur_cp[j].dstOffset + (h - gfx_cur_cp[j].srcOffset), h, sz};
                     break;
                 }
         }
@@ -5570,8 +5625,7 @@ static void gfast_finish_gfx(VkCommandBuffer cb) {
     gfx_dep(cb, VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
             VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT);
     gfx_back_n = 0;
-    // (the fill stays valid: these bytes now read the same from the heap and from the copy, so the next draw that wants
-    // them can still skip its copy. gfx_fill_invalid is for a writer the copy does not see - transform feedback)
+    gfx_invalidated = true;
 }
 
 // After a storing dispatch: its ranges back to the heap (before anything else reads them: draws, the CPU after the fence).
@@ -7010,12 +7064,12 @@ static bool wait_scene(_Atomic int *state) {
     if (atomic_load(state) == 0) queued_job(state, false, NULL);  // (its build next: skipped for a frame or two, not until
                                                              // the whole queue is done; 2: failed, nothing queued)
     static double budget_ms = -1;
-    if (budget_ms < 0) budget_ms = ENV("LARECOMP_VK_SCENE_WAIT_MS") ? atof(ENV("LARECOMP_VK_SCENE_WAIT_MS")) : 6;
+    if (budget_ms < 0) budget_ms = ENV("LARECOMP_VK_SCENE_WAIT_MS") ? atof(ENV("LARECOMP_VK_SCENE_WAIT_MS")) : 12;
     static uint64_t frame = ~0ull, spent_ns;
     uint64_t f = renderer_present_count();
     if (f != frame) frame = f, spent_ns = 0;
     uint64_t left = (uint64_t)(budget_ms * 1e6) > spent_ns ? (uint64_t)(budget_ms * 1e6) - spent_ns : 0;
-    if (left > 4000000ull) left = 4000000ull;
+    if (left > 6000000ull) left = 6000000ull;
     if (!left) return false;
     uint64_t t0 = SDL_GetTicksNS(), now = t0;
     while (atomic_load(state) == 0 && (now = SDL_GetTicksNS()) - t0 < left) SDL_DelayPrecise(100000);
@@ -7099,8 +7153,8 @@ static void draw(CmdRec *r, bool indexed) {
                 (unsigned long long)xfb_addr[2], (unsigned long long)xfb_size[2]);
     }
     draw_(r, indexed);
-    if ((g_vk.hdr || g_settings.hud_decoupling || g_settings.framegen) && st.rt.color[0] && !st.color_state[0] && st.rt.color[0]->backend &&
-        ((TexBackend *)st.rt.color[0]->backend)->presented)
+    if ((g_vk.hdr || (g_settings.framegen && g_settings.hud_decoupling)) && st.rt.color[0] && !st.color_state[0] &&
+        st.rt.color[0]->backend && ((TexBackend *)st.rt.color[0]->backend)->presented)
         hdr_snapshot(st.rt.color[0]);  // (the game's picture in the image it shows, before the HUD over it)
     PROF_ADD(prof_draw);
 }
@@ -7114,8 +7168,8 @@ static void vp_box_16_9(void) {
     pass_size(&pw, &ph);
     float u = fminf(pass_sx, pass_sy);
     vp_sx = vp_sy = u;
-    vp_ox = (pw - st.rt.color[0]->width * u) * 0.5f;
-    vp_oy = (ph - st.rt.color[0]->height * u) * 0.5f;
+    vp_ox = roundf((pw - st.rt.color[0]->width * u) * 0.5f);
+    vp_oy = roundf((ph - st.rt.color[0]->height * u) * 0.5f);
 }
 
 // HUD that follows the world (Pokémon Legends: Arceus, issue #15): the capture reticle around a Pokémon, the map
@@ -7164,7 +7218,7 @@ static void vp_box_world(const float *u) {
     float cx = (nx + 1) * 0.5f * (float)st.rt.color[0]->width;  // (its centre, in the target's 1920-wide units)
     uint64_t fr = renderer_present_count();
     if (!(fr == g_frame && fabsf(X - g_cx) < 150 && fabsf(Y - g_cy) < 150)) {  // (a new group: placed by this pane)
-        g_ox = cx * (pass_sx - vp_sx);  // (the box's scale; cx lands at cx * pass_sx, its wide place)
+        g_ox = roundf(cx * (pass_sx - vp_sx));  // (the box's scale; cx lands at cx * pass_sx, its wide place)
         g_frame = fr, g_cx = X, g_cy = Y;
     }
     vp_ox = g_ox;
@@ -7678,7 +7732,7 @@ static void draw_(CmdRec *r, bool indexed) {
     } else {
         uint32_t itype = (uint32_t)r->x[1];
         uint64_t iaddr = r->x[3];
-        if (!iaddr || iaddr < 0x1000 || !count) {
+        if (!iaddr || iaddr < 0x1000 || (!count && !g_ind_gpu)) {
             SKIP(SK_DEBUG_SKIP);
             return;
         }
@@ -7692,7 +7746,15 @@ static void draw_(CmdRec *r, bool indexed) {
             itype_vk = itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
             icount = count;
             ind_ok = true;
-            if (iaddr % isz == 0 && guest_direct(1, iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
+            if (!count && g_ind_gpu) {
+                if (iaddr % isz == 0 && !gc_lazy && GM_IN(iaddr, isz)) {
+                    ib.buf = gmem_buf;
+                    ib.off = GM_OFF(iaddr);
+                } else {
+                    SKIP(SK_DEBUG_SKIP);
+                    return;
+                }
+            } else if (iaddr % isz == 0 && guest_direct(1, iaddr, (uint64_t)count * isz, &ib.buf, &ib.off)) {
                 scan_src = src; scan_isz = isz; scan_restart = restart;  // max_index only if a stream gets copied
             } else {
                 ib = vk_transient_copy(src, (uint64_t)count * isz + 4, 4);
@@ -7770,6 +7832,7 @@ static void draw_(CmdRec *r, bool indexed) {
                 }
                 if (old_copy) need = old;
             }
+            else if (g_ind_gpu && !count) need = v.size ? v.size : 65536;
             else need = (uint64_t)max_index * stride + 256;
             if (v.size && need > v.size) need = v.size;
             if (!v.addr) { static const uint8_t zero[256]; sp = vk_transient_copy(zero, 256, 16); }
@@ -8087,7 +8150,7 @@ static void draw_indirect(CmdRec *r) {
             } else {
                 d.x[1] = 0; d.x[2] = p[0] + p[2]; d.x[3] = p[3]; d.x[4] = 1;
             }
-            if (d.x[2]) draw(&d, elements);
+            draw(&d, elements);
             g_ind_gpu = false;
             continue;
         }
@@ -9506,20 +9569,26 @@ void vk_present_draw(VkCommandBuffer cb, TexBackend *b, float vx, float vy, floa
     // Dynamic: the image occupies the top-left part of the texture; FSR maps that part to its whole output, otherwise
     // the present samples the part
     float fx = b->scalable && b->ax > 0 ? b->sx / b->ax : 1, fy = b->scalable && b->ay > 0 ? b->sy / b->ay : 1;
-    if (g_vk.hdr || g_settings.hud_decoupling || g_settings.framegen) {  // (vk_hdr_encode: where the game image is, to find its HUD)
+    if (g_vk.hdr || (g_settings.framegen && g_settings.hud_decoupling)) {  // (vk_hdr_encode: where the game image is, to find its HUD)
         hdr_game = b;
         float g[12] = {vx, vy, vw > 0 ? 1 / vw : 0, vh > 0 ? 1 / vh : 0, pv[4] * fx, pv[5] * fy, pv[6] * fx, pv[7] * fy, pv[0]};
         memcpy(hdr_place, g, sizeof hdr_place);
     }
     bool upscaled = false;
-    VkImageView src = post_process(cb, b, fx, fy, pv[6] > 0 ? vw / pv[6] : vw, pv[7] > 0 ? vh / pv[7] : vh, &upscaled);
+    double ow_d = pv[6] > 0 ? vw / pv[6] : vw, oh_d = pv[7] > 0 ? vh / pv[7] : vh;
+    VkImageView src = post_process(cb, b, fx, fy, ow_d, oh_d, &upscaled);
     float pvc[8];
     memcpy(pvc, pv, sizeof pvc);
     if (!upscaled) { pvc[4] *= fx; pvc[5] *= fy; pvc[6] *= fx; pvc[7] *= fy; }
     pv = pvc;
+    double sw_src = b->width * pvc[6], sh_src = b->height * pvc[7];
+    bool exact_1to1 = upscaled || (fabs(vw - sw_src) < 0.5 && fabs(vh - sh_src) < 0.5 &&
+                                   fabs(vx - floor(vx)) < 1e-3 && fabs(vy - floor(vy)) < 1e-3 &&
+                                   fabs(b->width * pvc[4] - floor(b->width * pvc[4])) < 1e-3 &&
+                                   fabs(b->height * pvc[5] - floor(b->height * pvc[5])) < 1e-3);
     VkPipeline p = present_pipeline(g_vk.sc_format);
     VkDescriptorSet ds = vk_alloc_set(present_set_layout);
-    VkDescriptorImageInfo ii = {vk_default_sampler(true), src, VK_IMAGE_LAYOUT_GENERAL};
+    VkDescriptorImageInfo ii = {vk_default_sampler(!exact_1to1), src, VK_IMAGE_LAYOUT_GENERAL};
     VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = ds, .dstBinding = 0, .descriptorCount = 1,
                               .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
     rec_UpdateDescriptorSets(1, &w);

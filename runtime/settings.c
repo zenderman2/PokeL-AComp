@@ -55,13 +55,14 @@ Settings g_settings = {
     .vsync = 0,          // 0: Off (Mailbox / Low latency), 1: On (FIFO / 60 Hz), 2: Off (Immediate / Uncapped)
     .framegen = false,
     .hud_decoupling = true,
+    .aniso16 = true,
     .tex_hd = true,
     .screen_filter = 4,       // Hisui Vibrant (Recommended)
     .draw_distance = DRAW_DISTANCE_HIGH, // High (2.5x - Recommended)
     .fov = 60,                // 60° (Default)
     .shadow_res = 1,
     .shadow_sharp = 1,
-    .gtao = 1,
+    .gtao = 0,
     .gtao_strength = 100,
     .ssgi_strength = 100,
     .xess_quality = 3,
@@ -235,7 +236,7 @@ void settings_video_recommend(unsigned vendor, bool integrated, uint64_t vram, c
     r->profile = p;
     // (Light: 720p, the Switch's handheld image - a fixed size, where 75% of the display was 810 lines on a 1080p screen
     // and 1080 on a 1440p one)
-    r->res_mode = p == VPROF_LIGHT ? RES_720 : p == VPROF_ULTRA ? RES_X15 : 1;
+    r->res_mode = p == VPROF_LIGHT ? RES_720 : p == VPROF_ULTRA ? RES_X15 : p == VPROF_HIGH ? RES_MATCH : 1;
     // 30 fps whatever the PC: at 60, Pokémon Legends: Arceus's frame-counting systems run twice as fast (thrown food
     // vanishes before wild Pokémon eat it, #9; fast menus and dialogue) - 60 stays the player's own, experimental choice
     r->fps60 = false;
