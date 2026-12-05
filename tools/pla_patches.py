@@ -97,17 +97,16 @@ def _pla_proj_aspect(gen, a):
 
 
 def _pla_const_dt_sec(gen, a):
-    """Replace hardcoded 1/30.0f (0x3d088889) fixed-step loads with dynamic frame delta-time at 60 FPS."""
+    """Replace hardcoded 1/30.0f (0x3d088889) fixed-step loads with dynamic frame delta-time."""
     w_prev = struct.unpack_from('<I', gen.nso.image, a - 4 - gen.base)[0]
     w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
     reg = w & 0x1f
     assert (w_prev & 0xffffffe0) == 0x52911120, (hex(a - 4), hex(w_prev))  # mov wR, #0x8889
     assert (w & 0xffffffe0) == 0x72a7a100, (hex(a), hex(w))                 # movk wR, #0x3d08, lsl #16
     assert (w_prev & 0x1f) == reg, (hex(a), hex(w_prev), hex(w))
-    return (f'{{ extern _Bool rt_pla_is_60fps(void); extern uint32_t rt_pla_dt_bits(void); '
-            f'c->x[{reg}] = rt_pla_is_60fps() ? (uint64_t)rt_pla_dt_bits() '
-            f': ((c->x[{reg}] & 0xffffull) | (0x3d08ull << 16)); }}'
-            f'  /* {a:#x}: movk w{reg}, #0x3d08, lsl #16 -> dynamic dt (1/30s at 30fps) */')
+    return (f'{{ extern uint32_t rt_pla_dt_bits(void); '
+            f'c->x[{reg}] = (uint64_t)rt_pla_dt_bits(); }}'
+            f'  /* {a:#x}: movk w{reg}, #0x3d08, lsl #16 -> dynamic dt */')
 
 
 def _pla_inv_dt_reg(gen, a):
@@ -132,23 +131,34 @@ def _pla_bt_tick_step(gen, a):
     """Convert AI/behavior-tree per-entity +1 frame step ([x0+0x88]) into 30Hz delta-time ticks."""
     w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
     assert w == 0x11000508, hex(w)  # add w8, w8, #1
-    return ('{ extern _Bool rt_pla_is_60fps(void); '
-            'extern uint32_t rt_pla_bt_tick_inc(uint64_t, uint32_t, float); '
-            'if (rt_pla_is_60fps()) { float dt_; memcpy(&dt_, &c->v[8], 4); '
-            'c->x[8] = rt_pla_bt_tick_inc(c->x[0], (uint32_t)c->x[8], dt_); } '
-            'else { c->x[8] = (uint32_t)((uint32_t)c->x[8] + 1u); } }'
+    return ('{ extern uint32_t rt_pla_bt_tick_inc(uint64_t, uint32_t, float); '
+            'float dt_; memcpy(&dt_, &c->v[8], 4); '
+            'c->x[8] = rt_pla_bt_tick_inc(c->x[0], (uint32_t)c->x[8], dt_); }'
             f'  /* {a:#x}: AI/BT integer tick step -> 30Hz delta-time accumulator */')
 
 
+def _pla_bt_seq_step(gen, a):
+    """Scale BattleSequence (.wbin) frame cursor advance (fadd s1, s1, s2) by dt while hitting integer keyframes."""
+    w_prev = struct.unpack_from('<I', gen.nso.image, a - 4 - gen.base)[0]
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w_prev == 0xbd40f262, hex(w_prev)  # ldr s2, [x19, #0xf0]
+    assert w == 0x1e222821, hex(w)            # fadd s1, s1, s2
+    return ('{ extern float rt_pla_bt_seq_next(uint64_t, float, float); '
+            'float cur_, rate_, nxt_; memcpy(&cur_, &c->v[1], 4); memcpy(&rate_, &c->v[2], 4); '
+            'nxt_ = rt_pla_bt_seq_next(c->x[19], cur_, rate_); '
+            'c->v[1] = 0; memcpy(&c->v[1], &nxt_, 4); }'
+            f'  /* {a:#x}: BattleSequence frame step -> dt-scaled keyframe-preserving cursor */')
+
+
 def _pla_msg_typewriter_pace(gen, a):
-    """Pace FieldMessageWindow ([x0+0x9c]) typewriter character countdown to 30Hz at 60 FPS."""
+    """Pace FieldMessageWindow ([x0+0x9c]) typewriter character countdown to 30Hz via delta-time."""
     w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
     w_prev = struct.unpack_from('<I', gen.nso.image, a - 4 - gen.base)[0]
     assert w == 0xb9409c08, hex(w)       # ldr w8, [x0, #0x9c]
     assert w_prev == 0x540000e1, hex(w_prev)  # b.ne #0x70024853c4
     target = a + 0x18  # 0x70024853c4
-    return ('{ extern _Bool rt_pla_is_60fps(void); extern uint32_t rt_pla_step30_slot(uint32_t); '
-            f'if (rt_pla_is_60fps() && rt_pla_step30_slot(0) == 0) {{ goto L_{target:x}; }} '
+    return ('{ extern uint32_t rt_pla_step30_slot(uint32_t); '
+            f'if (rt_pla_step30_slot(0) == 0) {{ goto L_{target:x}; }} '
             'c->x[8] = (uint32_t)LD32(c->x[0] + 0x9c); }'
             f'  /* {a:#x}: FieldMessageWindow typewriter countdown paced to 30Hz */')
 
@@ -163,7 +173,6 @@ _PLA_FIXED_DT_SITES = (
     0x70016832c4,  # Elapsed timer ([x20, #0x1a0])
     0x70016832e8,  # 6.0s timer ([x20, #0x198])
     0x70016836d4,  # Elapsed timer ([x19, #0x19c])
-    0x70008eedb8,  # Battle effect model timer counter * (1/30f)
     0x70017177b8,  # Entity/Pokemon rotation slerp angular step
     0x7001728058,  # Entity/Pokemon rotation slerp angular step
     0x700191d2bc,  # Battle effect/action duration / (1/30f) -> frame count
@@ -209,10 +218,12 @@ def pla_patches(build):
             0x7002a8d754: _pla_crash_guard_store2,
             0x7002994e2c: _pla_proj_aspect,
             0x7001051868: _pla_bt_tick_step,
+            0x70009dc3e4: _pla_bt_seq_step,
             0x70024853ac: _pla_msg_typewriter_pace,
             0x7000af0c94: _pla_inv_dt_reg,
             0x7001982960: _pla_inv_dt_reg,
             0x7001a71a6c: _pla_inv_dt_freg,
+            0x7001a71abc: _pla_inv_dt_freg,
             0x7001e1f194: _pla_inv_dt_freg,
             0x7001e1f3a0: _pla_inv_dt_freg,
             0x7001e21dd8: _pla_inv_dt_freg,

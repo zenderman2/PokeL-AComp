@@ -588,10 +588,9 @@ static void tab_display(bool in_game) {
     // (up to 4x: 7680 x 4320, 8K - more only ran out of GPU memory, and sat next to 75% in the list)
     // (Match display in the middle: left from it 75% / 50% / 25%, right Dynamic then 1x-4x; user 2026-10-11)
     const char *res[] = {"25%", "50%", "75%", TR("Match display", "Igual à tela"), TR("Dynamic", "Dinâmica"),
-                         TR("720p (Switch handheld)", "720p (Switch portátil)"),
-                         TR("768p (Native 1366x768)", "768p (Nativa 1366x768)"), "1x",
+                         TR("720p (Switch handheld)", "720p (Switch portátil)"), "1x",
                          TR("1.5x (experimental)", "1.5x (experimental)"), "2x", "3x", "4x"};
-    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, RES_720, RES_768, 1, RES_X15, 2, 3, 4};
+    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, RES_720, 1, RES_X15, 2, 3, 4};
     enum { RES_MATCH_AT = 3 };
     enum { NRES = sizeof res_mode / sizeof res_mode[0] };
     {
@@ -623,6 +622,25 @@ static void tab_display(bool in_game) {
         if (opt_choice(TR("Internal resolution", "Resolução interna"), &ri, res, NRES, rdef, d, false))
             g_settings.res_mode = res_mode[ri], g_settings.res_auto = false;
     }
+#ifndef __APPLE__
+    {   // Move-effect & shader precompilation (runtime/nvn/shader_prep.c shader_prep_boot): applies from next start
+        int sc = g_settings.gpu_compat[GPU_SHADER_PREP] == GPU_OFF ? 1 : 0;
+        const char *sc_modes[] = {
+            TR("Precompile before play (Recommended)", "Pré-compilar antes de jogar (Recomendado)"),
+            TR("On-demand during gameplay (Weak GPUs)", "Sob demanda durante o jogo (GPUs fracas)")
+        };
+        if (opt_choice(TR("Move effects & shaders", "Efeitos de golpes e shaders"), &sc, sc_modes, 2, 0,
+                       TR("Precompile before play (Recommended): compiles Pokémon move effects and game shaders once before "
+                          "gameplay starts so battles and exploration stay smooth without shader-compile stutters.\n"
+                          "On-demand (Weak GPUs): skips upfront compilation for faster launch and compiles shaders as they appear. "
+                          "Applies from the next start.",
+                          "Pré-compilar antes de jogar (Recomendado): compila efeitos de golpes e shaders antes de começar "
+                          "para batalhas e exploração sem engasgos.\n"
+                          "Sob demanda (GPUs fracas): pula a compilação inicial e compila conforme aparecem no jogo. "
+                          "Vale a partir do próximo início.")))
+            g_settings.gpu_compat[GPU_SHADER_PREP] = (sc == 1) ? GPU_OFF : GPU_AUTO;
+    }
+#endif
     opt_end();
 }
 

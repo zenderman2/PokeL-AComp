@@ -11,6 +11,7 @@
 //   LARECOMP_FRAMEPACE=1     hand the timer the vsyncs elapsed (default: the game's own value)
 //   LARECOMP_FRAME_STEPS_MAX maximum steps per frame (default 4: after a long stall the game doesn't jump ahead)
 //   LARECOMP_FORCE_STEPS=<n> (test) always n
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -132,14 +133,10 @@ static uint64_t pla_frame_dt_ns(uint32_t slot, uint64_t default_ns) {
     static int logged_mode = -1;
     if (logged_mode != (int)fps60) {
         logged_mode = (int)fps60;
-        LOG("[pace] PLA frame clock mode: %s (target dt = %.3f ms, dynamic delta-time %s)\n",
-            fps60 ? "60 FPS" : "30 FPS", (double)target_ns / 1e6, fps60 ? "enabled" : "fixed");
-    }
-    if (!fps60) {
         last_ns = 0;
         cur_dt_ns = target_ns;
-        __atomic_store_n(&g_pla_cur_dt_ns, cur_dt_ns, __ATOMIC_RELAXED);
-        return target_ns;
+        LOG("[pace] PLA frame clock mode: %s (target dt = %.3f ms, dynamic delta-time enabled)\n",
+            fps60 ? "60 FPS" : "30 FPS", (double)target_ns / 1e6);
     }
     if (slot == 0 || !cur_dt_ns) {
         uint64_t now = plat_now_ns();
@@ -152,8 +149,7 @@ static uint64_t pla_frame_dt_ns(uint32_t slot, uint64_t default_ns) {
             // Ignore long loading / shader-compile stalls (> 100 ms) so the player doesn't jump ahead
             cur_dt_ns = target_ns;
         } else {
-            // (no step under 1/60 s: the presents are capped at 60 - runtime/nvn/objects.c present_pace; the 240 fps
-            // floor of VSync off (Unlimited) ran the frame-counting systems up to 4x faster still)
+            // Clamp to the active mode's target frame time floor and 20 FPS ceiling (50 ms)
             if (real_ns < target_ns) real_ns = target_ns;
             if (real_ns > 50000000ull) real_ns = 50000000ull;  // floor at 20 FPS (50 ms) max step
             cur_dt_ns = cur_dt_ns ? (cur_dt_ns * 3 + real_ns) / 4 : real_ns;
@@ -164,16 +160,16 @@ static uint64_t pla_frame_dt_ns(uint32_t slot, uint64_t default_ns) {
 }
 
 float rt_pla_dt_sec(void) {
-    if (!rt_pla_is_60fps()) return 1.0f / 30.0f;
     uint64_t ns = __atomic_load_n(&g_pla_cur_dt_ns, __ATOMIC_RELAXED);
-    float dt = (float)((ns ? (double)ns : 16666667.0) / 1e9);
+    if (!ns) ns = rt_pla_is_60fps() ? 16666667ull : 33333333ull;
+    if (ns == 33333333ull || ns == 33333334ull) return 1.0f / 30.0f;
+    float dt = (float)((double)ns / 1e9);
     if (dt < (1.0f / 120.0f)) dt = 1.0f / 120.0f;
     if (dt > 0.05f) dt = 0.05f;
     return dt;
 }
 
 uint32_t rt_pla_dt_bits(void) {
-    if (!rt_pla_is_60fps()) return 0x3d088889u;  // exact 1/30.0f in 30 FPS mode
     float dt = rt_pla_dt_sec();
     uint32_t bits;
     memcpy(&bits, &dt, sizeof(bits));
@@ -182,16 +178,20 @@ uint32_t rt_pla_dt_bits(void) {
 
 // Convert per-frame calls on 30Hz integer counters into 30Hz steps using real delta-time.
 uint32_t rt_pla_step30_slot(uint32_t slot) {
-    if (!rt_pla_is_60fps()) return 1;
     enum { NSLOTS = 8 };
     static int lock;
     static double acc[NSLOTS];
     if (slot >= NSLOTS) slot = 0;
     float dt = rt_pla_dt_sec();
+    double inc = (double)dt * 30.0;
+    if (fabs(inc - 1.0) < 1e-4) inc = 1.0;
     while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {}
-    acc[slot] += (double)dt * 30.0;
-    uint32_t steps = (uint32_t)acc[slot];
-    acc[slot] -= (double)steps;
+    acc[slot] += inc;
+    uint32_t steps = (uint32_t)(acc[slot] + 1e-5);
+    if (steps > 0) {
+        acc[slot] -= (double)steps;
+        if (acc[slot] < 0.0) acc[slot] = 0.0;
+    }
     __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
     return steps;
 }
@@ -200,27 +200,88 @@ uint32_t rt_pla_step30_slot(uint32_t slot) {
 // [entity + 0x84] and [entity + 0x88] are reset every active BT tick, so fractional 1/30s remainder
 // is tracked per entity pointer across frames to keep wait/cooldown timers at exact 1.0x speed.
 uint32_t rt_pla_bt_tick_inc(uint64_t entity_ptr, uint32_t prev_ticks, float dt_sec) {
-    if (!rt_pla_is_60fps()) return prev_ticks + 1u;
     if (dt_sec <= 0.0f || dt_sec > 0.2f) dt_sec = rt_pla_dt_sec();
-    enum { NENT = 4096 };
+    enum { NENT = 4096, PROBE = 8 };
     static int lock;
+    static uint32_t evict_rr;
     static struct { uint64_t ptr; float rem; } tab[NENT];
-    uint32_t idx = (uint32_t)((entity_ptr >> 4) ^ (entity_ptr >> 16)) & (NENT - 1);
+    const float step30 = 1.0f / 30.0f;
+    if (fabsf(dt_sec - step30) < 1e-4f) dt_sec = step30;
+    uint32_t base = (uint32_t)((entity_ptr >> 4) ^ (entity_ptr >> 16)) & (NENT - 1);
     while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {}
+    uint32_t idx = base;
+    for (uint32_t k = 0; k < PROBE; k++) {
+        uint32_t i = (base + k) & (NENT - 1);
+        if (tab[i].ptr == entity_ptr || tab[i].ptr == 0) {
+            idx = i;
+            break;
+        }
+        if (k == PROBE - 1) idx = (base + (evict_rr++ & (PROBE - 1))) & (NENT - 1);
+    }
     if (tab[idx].ptr != entity_ptr) {
         tab[idx].ptr = entity_ptr;
         tab[idx].rem = 0.0f;
     }
     float rem = tab[idx].rem + dt_sec;
     uint32_t inc = 0;
-    const float step30 = 1.0f / 30.0f;
-    while (rem >= step30) {
+    while (rem + 1e-5f >= step30) {
         rem -= step30;
+        if (rem < 0.0f) rem = 0.0f;
         inc++;
     }
     tab[idx].rem = rem;
     __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
     return prev_ticks + inc;
+}
+
+// Delta-time stepper for PLA BattleSequence (.wbin) frame cursors ([x19+0xe8]) so battles run at 1.0x speed
+// at any FPS while hitting exact integer keyframe equality checks (fcmp s1, s0; b.eq).
+float rt_pla_bt_seq_next(uint64_t seq_ptr, float cur, float rate) {
+    if (rate == 0.0f) return cur;
+    enum { NSEQ = 2048, PROBE = 8 };
+    static int lock;
+    static uint32_t evict_rr;
+    static struct { uint64_t ptr; float expected; float rem; } tab[NSEQ];
+    float scale = rt_pla_dt_sec() * 30.0f;
+    if (fabsf(scale - 1.0f) < 1e-4f) scale = 1.0f;
+    float delta = rate * scale;
+    uint32_t base = (uint32_t)((seq_ptr >> 4) ^ (seq_ptr >> 16)) & (NSEQ - 1);
+    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {}
+    uint32_t idx = base;
+    for (uint32_t k = 0; k < PROBE; k++) {
+        uint32_t i = (base + k) & (NSEQ - 1);
+        if (tab[i].ptr == seq_ptr || tab[i].ptr == 0) {
+            idx = i;
+            break;
+        }
+        if (k == PROBE - 1) idx = (base + (evict_rr++ & (PROBE - 1))) & (NSEQ - 1);
+    }
+    float carry = 0.0f;
+    if (tab[idx].ptr == seq_ptr && fabsf(cur - tab[idx].expected) < 1e-3f) carry = tab[idx].rem;
+    else tab[idx].ptr = seq_ptr;
+    float raw = cur + carry + delta;
+    if (fabsf(raw - roundf(raw)) < 1e-5f) raw = roundf(raw);
+    float next = raw;
+    float rem = 0.0f;
+    if (delta > 0.0f) {
+        float c0 = floorf(cur + 1e-5f);
+        float c1 = floorf(raw);
+        if (c1 > c0) {
+            next = c0 + 1.0f;
+            rem = raw - next;
+        }
+    } else if (delta < 0.0f) {
+        float c0 = ceilf(cur - 1e-5f);
+        float c1 = ceilf(raw);
+        if (c1 < c0) {
+            next = c0 - 1.0f;
+            rem = raw - next;
+        }
+    }
+    tab[idx].expected = next;
+    tab[idx].rem = rem;
+    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+    return next;
 }
 
 // Game time handed out (slot 0: once per game frame), for pace_report's speed check
@@ -270,21 +331,20 @@ void pace_report(int interval, bool paced) {
         !frames ? " (clock not running: loading / start screen)" : ratio > 1.15 ? " <- FASTER than real time" :
         ratio < 0.85 ? " <- slow motion" : "",
         (unsigned long long)frames, frames ? (double)(gt - gt0) / 1e6 / (double)frames : 0.0, drawn, shown,
-        g_settings.framegen ? " (frame generation on)" : "", rt_pla_is_60fps() ? "60 fps (dynamic dt)" : "30 fps (fixed dt)",
+        g_settings.framegen ? " (frame generation on)" : "", rt_pla_is_60fps() ? "60 fps (dynamic dt)" : "30 fps (dynamic dt)",
         interval, paced ? "(paced)" : "(not paced)", vs[g_settings.vsync >= 0 && g_settings.vsync < 3 ? g_settings.vsync : 0]);
     t0 = now, gt0 = gt, gf0 = gf, pc0 = pc, fg0 = fg;
 }
 
 uint32_t rt_pla_inv_dt_bits(void) {
-    if (!rt_pla_is_60fps()) return 0x41efffffu;
     float inv = 1.0f / rt_pla_dt_sec();
+    if (fabsf(inv - 30.0f) < 1e-3f) return 0x41efffffu;
     uint32_t u;
     memcpy(&u, &inv, sizeof u);
     return u;
 }
 
 uint32_t rt_pla_inv_dt30_bits(void) {
-    if (!rt_pla_is_60fps()) return 0x41f00000u;
     float inv = 1.0f / rt_pla_dt_sec();
     uint32_t u;
     memcpy(&u, &inv, sizeof u);

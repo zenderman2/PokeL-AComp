@@ -465,7 +465,6 @@ void output_scale(double dw, double dh, bool reshape_allowed, double now, double
     else if (mode >= 1 && mode <= 8) h = mode == 1 && g_gpu_integrated ? 720 / 1080.0 : mode;
     else if (mode == RES_X15) h = 1.5;  // (between 1x and 2x: most of 2x's smoothing for about half its cost)
     else if (mode == RES_720) h = 720 / 1080.0;  // (the Switch's handheld image: Steam Deck, integrated / older GPUs)
-    else if (mode == RES_768) h = hh ? 768.0 / 720.0 : 768.0 / 1080.0;  // (1366x768 native panel resolution)
     else {
         h = reshape ? dh / 1080.0 : fit;  // Match display
         if (hh) h *= 1080.0 / 720.0;

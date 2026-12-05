@@ -24,7 +24,7 @@
 >
 > **1. Audio hiss.** Background music plays and most sounds are normal in towns, the field and battles, but the game's sound comes out quieter than it should. Turning the volume up brings out a **hiss**, heard most clearly in quiet scenes and on the **title screen**, whose soft music is buried under it.
 >
-> **Note:** Fixed in **PokeLA-Victor v0.0.1** (forked from **PokeLA-Recomp 0.27.2**): NVN fixed-function AlphaTest (`discard`) resolves the grey `#626262` boxes around large titles / battle VFX, delta-time fixes keep Pokéball throws, Berries/Bait, and battles at 1x speed in 60 FPS, and a dedicated **768p (Native 1366x768)** option is available in Video settings.
+> **Note:** Fixed in **PokeLA-Victor v0.0.1** (forked from **PokeLA-Recomp 0.27.2**): NVN fixed-function AlphaTest (`discard`) resolves the grey `#626262` boxes around large titles / battle VFX, and delta-time fixes keep Pokéball throws, Berries/Bait, and battles at 1x speed in 60 FPS.
 
 > [!WARNING]
 > ### ⚠️ Projeto em Desenvolvimento Ativo / Project in Active Development
@@ -59,7 +59,7 @@ The game's ARM64 machine code is translated ahead-of-time (AOT) into C and compi
 - **HUD Decoupling**: Isolates 2D UI elements (minimap, health gauges, reticles, text) via `hdr_snapshot` to eliminate ghosting artifacts during Frame Generation.
 - **Explicit VSync Modes**: Choose between *Off (Low Latency / Mailbox)*, *On (VSync / 60 Hz - FIFO)*, or *Off (Unlimited / Immediate)* with instant swapchain recreation.
 - **VSync: Off (Unlimited)**: presents without waiting for the display (lowest latency, may tear), capped at the chosen 30 or 60 FPS.
-- **Internal Resolution Scaling**: From 25% up to 4x native 1080p (4K UHD) with Dynamic Resolution scaling, plus **720p (Switch handheld)** and **768p (Native 1366x768)** options.
+- **Internal Resolution Scaling**: From 25% up to 4x native 1080p (4K UHD) with Dynamic Resolution scaling, plus a **720p (Switch handheld)** option.
 - **CPU / GPU overlap (automatic)**: the CPU builds the next frame while the GPU draws the current one. It is turned off automatically on CPUs with 8 threads or fewer and on AMD GPUs, where it crashed in the past (override in **F1 > Advanced Video > Compatibility**, or with `LARECOMP_GPU_OVERLAP=1` / `0`).
 - **High Core-Count Scaling (Intel Xeon & Multi-Core CPUs)**: Dynamic worker thread scaling (up to 8 parallel texture deswizzling threads on 16-24+ thread CPUs) eliminating texture streaming stutter.
 - **Dedicated GPU Memory Unlocking (Intel Arc & High-VRAM GPUs)**: Full 3.1 GB physical pool unlocked for GPUs with dedicated VRAM (such as the 12 GB Intel Arc B580 Battlemage), preventing memory thrashing.
