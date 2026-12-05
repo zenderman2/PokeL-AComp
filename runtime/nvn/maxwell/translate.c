@@ -2725,10 +2725,16 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
         sp(&s, "uint gfind(uint g) { uint n = gmap[%d].x; for (uint i = 0u; i < n; i++) { uint o = g - gmap[i].x; "
                "if (g >= gmap[i].x && o < gmap[i].y) return gmap[i].z + (o >> 2); } return 0xFFFFFFFFu; }\n", GMAP_MAX);
     }
+    bool has_alpha_test = stage == STAGE_FRAGMENT && !dbg && (c->omap_target & 0xF) != 0 &&
+                          key && key->alpha_test >= 1 && key->alpha_test <= 7 && key->rt_kind[0] == 0;
+    if (has_alpha_test) {
+        c->uses_rscale = true;
+        info->uses_discard = true;
+    }
     if (xfb) sp(&s, "layout(std140, set = 0, binding = 18) uniform RScale { vec4 rscale[70]; };\n");
     if (c->uses_rscale && stage != STAGE_VERTEX) {
         sp(&s, "layout(std140, set = %d, binding = 18) uniform RScale { vec4 rscale[%d]; };\n", set,
-           key && key->flip_x ? 66 : 65);  // ([65]: mirror mode's render target width)
+           key && (key->flip_x || has_alpha_test) ? 66 : 65);  // ([65].x: mirror mode width; [65].y: alpha ref)
         info->uses_rscale = true;
     }
     bool tint = stage == STAGE_FRAGMENT && !dbg && (c->omap_target & 0x7) == 0x7 && (!key || key->rt_kind[0] == 0);
@@ -2847,6 +2853,13 @@ static ShaderInfo *glsl_finish(Ctx *c, bool any_branch, bool dbg) {
                 }
                 r++;
             }
+        }
+        if (has_alpha_test) {
+            static const char *const at_cond[8] = {
+                NULL, "false", "at_a < rscale[65].y", "at_a == rscale[65].y", "at_a <= rscale[65].y",
+                "at_a > rscale[65].y", "at_a != rscale[65].y", "at_a >= rscale[65].y"
+            };
+            sp(&s, "  { float at_a = %s; if (!(%s)) discard; }\n", (c->omap_target & 0x8) ? "c0.a" : "1.0f", at_cond[key->alpha_test]);
         }
         if (tint)
             sp(&s, "  if (ltint[0].w > 0.0f) { vec3 g = c0.rgb; float l = dot(g, vec3(0.299f, 0.587f, 0.114f));\n"
@@ -3086,6 +3099,12 @@ static ShaderInfo *translate(const uint8_t *blob, size_t max_size, int stage, co
         }
         sp(&args, ", device uchar *gmem [[buffer(%d)]]", GMEM_BUFFER_INDEX);
     }
+    bool has_alpha_test = stage == STAGE_FRAGMENT && !dbg && (c->omap_target & 0xF) != 0 &&
+                          key && key->alpha_test >= 1 && key->alpha_test <= 7 && key->rt_kind[0] == 0;
+    if (has_alpha_test) {
+        c->uses_rscale = true;
+        info->uses_discard = true;
+    }
     if (c->uses_rscale && stage != STAGE_VERTEX) {
         sp(&args, ", constant float4 *rscale [[buffer(18)]]");
         info->uses_rscale = true;
@@ -3170,6 +3189,13 @@ static ShaderInfo *translate(const uint8_t *blob, size_t max_size, int stage, co
                 }
                 r++;
             }
+        }
+        if (has_alpha_test) {
+            static const char *const at_cond[8] = {
+                NULL, "false", "at_a < rscale[65].y", "at_a == rscale[65].y", "at_a <= rscale[65].y",
+                "at_a > rscale[65].y", "at_a != rscale[65].y", "at_a >= rscale[65].y"
+            };
+            sp(&s, "  { float at_a = %s; if (!(%s)) discard_fragment(); }\n", (c->omap_target & 0x8) ? "o.c0.a" : "1.0f", at_cond[key->alpha_test]);
         }
         if (tint)
             sp(&s, "  if (ltint[0].w > 0.0f) { float3 g = o.c0.rgb; float l = dot(g, float3(0.299f, 0.587f, 0.114f));\n"

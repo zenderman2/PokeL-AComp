@@ -110,6 +110,24 @@ def _pla_const_dt_sec(gen, a):
             f'  /* {a:#x}: movk w{reg}, #0x3d08, lsl #16 -> dynamic dt (1/30s at 30fps) */')
 
 
+def _pla_inv_dt_reg(gen, a):
+    """Replace hardcoded ~30.0f (0x41efffff) inverse-dt velocity recovery with 1/dt at 60 FPS."""
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    reg = w & 0x1f
+    assert (w & 0xffffffe0) == 0x12b7c200, (hex(a), hex(w))  # mov wR, #0x41efffff
+    return (f'{{ extern uint32_t rt_pla_inv_dt_bits(void); c->x[{reg}] = rt_pla_inv_dt_bits(); }}'
+            f'  /* {a:#x}: mov w{reg}, #0x41efffff -> 1/dt (29.999998f at 30fps) */')
+
+
+def _pla_inv_dt_freg(gen, a):
+    """Replace hardcoded fmov sN, #30.0f step divisors with 1/dt at 60 FPS."""
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    reg = w & 0x1f
+    assert (w & 0xffffffe0) == 0x1e27d000, (hex(a), hex(w))  # fmov sR, #30.0
+    return (f'{{ extern uint32_t rt_pla_inv_dt30_bits(void); c->v[{reg}] = rt_pla_inv_dt30_bits(); }}'
+            f'  /* {a:#x}: fmov s{reg}, #30.0 -> 1/dt (30.0f at 30fps) */')
+
+
 def _pla_bt_tick_step(gen, a):
     """Convert AI/behavior-tree per-entity +1 frame step ([x0+0x88]) into 30Hz delta-time ticks."""
     w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
@@ -145,7 +163,11 @@ _PLA_FIXED_DT_SITES = (
     0x70016832c4,  # Elapsed timer ([x20, #0x1a0])
     0x70016832e8,  # 6.0s timer ([x20, #0x198])
     0x70016836d4,  # Elapsed timer ([x19, #0x19c])
-    0x7001982934,  # Character controller linear displacement
+    0x70008eedb8,  # Battle effect model timer counter * (1/30f)
+    0x70017177b8,  # Entity/Pokemon rotation slerp angular step
+    0x7001728058,  # Entity/Pokemon rotation slerp angular step
+    0x700191d2bc,  # Battle effect/action duration / (1/30f) -> frame count
+    0x7001982934,  # Character controller / Pokeball sweep displacement
     0x7001983764,  # Fixed-dt getter (used by gravity/displacement/velocity at 0x700252.., 0x70025a..)
     0x700198e024,  # Character angular/position integration
     0x700198ec70,  # Character rotation delta integration
@@ -188,6 +210,13 @@ def pla_patches(build):
             0x7002994e2c: _pla_proj_aspect,
             0x7001051868: _pla_bt_tick_step,
             0x70024853ac: _pla_msg_typewriter_pace,
+            0x7000af0c94: _pla_inv_dt_reg,
+            0x7001982960: _pla_inv_dt_reg,
+            0x7001a71a6c: _pla_inv_dt_freg,
+            0x7001e1f194: _pla_inv_dt_freg,
+            0x7001e1f3a0: _pla_inv_dt_freg,
+            0x7001e21dd8: _pla_inv_dt_freg,
+            0x70025543dc: _pla_inv_dt_freg,
         }
         for a in _PLA_FIXED_DT_SITES:
             p[a] = _pla_const_dt_sec

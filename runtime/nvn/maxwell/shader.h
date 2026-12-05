@@ -55,6 +55,7 @@ typedef struct {
     uint8_t xfb_count[4];
     uint16_t xfb_stride[4];
     uint32_t sint_slots;    // (GLSL) the slots with a signed integer format: an isampler, results read as int bits
+    uint8_t alpha_test;     // (GLSL fragment) NVN alpha test compare op (1=NEVER..7=GEQUAL; 0/8=off); ref in rscale[65].y
 } ShaderKey;
 
 typedef struct {

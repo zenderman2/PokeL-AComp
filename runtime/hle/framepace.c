@@ -275,3 +275,20 @@ void pace_report(int interval, bool paced) {
     t0 = now, gt0 = gt, gf0 = gf, pc0 = pc, fg0 = fg;
 }
 
+uint32_t rt_pla_inv_dt_bits(void) {
+    if (!rt_pla_is_60fps()) return 0x41efffffu;
+    float inv = 1.0f / rt_pla_dt_sec();
+    uint32_t u;
+    memcpy(&u, &inv, sizeof u);
+    return u;
+}
+
+uint32_t rt_pla_inv_dt30_bits(void) {
+    if (!rt_pla_is_60fps()) return 0x41f00000u;
+    float inv = 1.0f / rt_pla_dt_sec();
+    uint32_t u;
+    memcpy(&u, &inv, sizeof u);
+    return u;
+}
+
+

@@ -1,10 +1,11 @@
 <div align="center">
 
-<img src="docs/icon/icon_1024.png" alt="PokeL-ARecomp Icon" width="140">
+<img src="docs/icon/icon_1024.png" alt="PokeLA-Victor Icon" width="140">
 
-# PokeL-ARecomp (PLA Recomp)
+# PokeLA-Victor
 
 **A native PC port of *Pokémon Legends: Arceus*, built by static recompilation.**
+> Picked up and enhanced from **PokeLA-Recomp v0.27.2**.
 
 **English** · [Português (Brasil)](README.pt-BR.md)
 
@@ -23,9 +24,7 @@
 >
 > **1. Audio hiss.** Background music plays and most sounds are normal in towns, the field and battles, but the game's sound comes out quieter than it should. Turning the volume up brings out a **hiss**, heard most clearly in quiet scenes and on the **title screen**, whose soft music is buried under it.
 >
-> **2. Grey boxes on big titles.** When a large title leaves the screen (area names, *Strong Style* / *Agile Style* moves), **grey rectangles flash** where the text was, then disappear. The text itself reads correctly.
->
-> Both are known and **being worked on**. You don't need to report them again.
+> **Note:** Fixed in **PokeLA-Victor v0.0.1** (forked from **PokeLA-Recomp 0.27.2**): NVN fixed-function AlphaTest (`discard`) resolves the grey `#626262` boxes around large titles / battle VFX, delta-time fixes keep Pokéball throws, Berries/Bait, and battles at 1x speed in 60 FPS, and a dedicated **768p (Native 1366x768)** option is available in Video settings.
 
 > [!WARNING]
 > ### ⚠️ Projeto em Desenvolvimento Ativo / Project in Active Development
@@ -42,25 +41,25 @@
 >
 > We kindly ask for your patience and understanding! If you encounter any bugs or crashes, **please help us by opening a report in the [Issues](https://github.com/fabioschmidt01/PokeL-ARecomp/issues) tab**, attaching your `larecomp.ini` and the logs from the `logs` folder (after a crash, the crash window's **Report on GitHub** button gathers everything and opens the issue already filled in). Your feedback is essential to helping us improve the port as quickly as possible!
 
-**PokeL-ARecomp** (PLA Recomp) turns *Pokémon Legends: Arceus* Nintendo Switch code into a native 64-bit Windows and Linux program.
+**PokeLA-Victor** turns *Pokémon Legends: Arceus* Nintendo Switch code into a native 64-bit Windows and Linux program (picked from **PokeLA-Recomp 0.27.2**).
 The game's ARM64 machine code is translated ahead-of-time (AOT) into C and compiled natively for x86-64. The Nintendo Switch OS kernel, filesystem, audio and Maxwell NVN graphics are reimplemented directly on top of Vulkan.
 
 **No emulator runs while you play.** The game executes natively on your CPU and GPU.
 
 > [!IMPORTANT]
-> **You need your own copy of the game.** PokeL-ARecomp does not bundle any game code, ROMs, assets, textures or encryption keys. You must dump your legally purchased game (`.nsp` / `.xci` + update 1.1.1) and `prod.keys` from your own console.
+> **You need your own copy of the game.** PokeLA-Victor does not bundle any game code, ROMs, assets, textures or encryption keys. You must dump your legally purchased game (`.nsp` / `.xci` + update 1.1.1) and `prod.keys` from your own console.
 
 ---
 
 ## Features
 
 ### Performance & Engine
-- **30 FPS (recommended) or 60 FPS (⚠️ experimental)**: 30 FPS runs everything at the Switch's intended speed. At 60 FPS camera and movement keep their speed through dynamic delta-time pacing, but parts of the game count frames instead of time and run **twice as fast**: thrown food disappears before wild Pokémon can eat it ([#9](https://github.com/fabioschmidt01/PokeL-ARecomp/issues/9)), and menus, dialogue and some effects are faster. These are **known, long-standing limits of Pokémon Legends: Arceus at 60 FPS** — no 60 FPS patch for this game (emulator cheats, FPSLocker) has fixed them — not new bugs of this port. Switch to 30 FPS to feed Pokémon. The frame rate is unsteady in the open world (around 40–50 fps on the test machine), with brief hitches the first time each shader is compiled.
+- **30 FPS (recommended) or 60 FPS (delta-time paced)**: 30 FPS runs everything at the Switch's intended speed. At 60 FPS, dynamic delta-time pacing scales movement, camera, Pokéball throws, Berries/Bait, and battle/effect frame timers so gameplay stays at 1.0x speed.
 - **Frame Generation (2x)**: shows an extra frame between every two game frames — **60 on screen with the game at 30 FPS** (its logic stays at the Switch's speed) or 120 at 60 FPS. The extra frame is a blend of its two neighbours (no motion estimation yet): smoother in slow camera pans, with ghosting on fast movement. Works on any GPU.
 - **HUD Decoupling**: Isolates 2D UI elements (minimap, health gauges, reticles, text) via `hdr_snapshot` to eliminate ghosting artifacts during Frame Generation.
 - **Explicit VSync Modes**: Choose between *Off (Low Latency / Mailbox)*, *On (VSync / 60 Hz - FIFO)*, or *Off (Unlimited / Immediate)* with instant swapchain recreation.
-- **VSync: Off (Unlimited)**: presents without waiting for the display (lowest latency, may tear), but always capped at the chosen 30 or 60 FPS — running faster made the frame-counting systems (menus, thrown food) faster still.
-- **Internal Resolution Scaling**: From 25% up to 4x native 1080p (4K UHD) with Dynamic Resolution scaling, plus a **720p (Switch handheld)** option, the default of the *Light* profile, for Steam Deck, integrated GPUs and entry-level cards.
+- **VSync: Off (Unlimited)**: presents without waiting for the display (lowest latency, may tear), capped at the chosen 30 or 60 FPS.
+- **Internal Resolution Scaling**: From 25% up to 4x native 1080p (4K UHD) with Dynamic Resolution scaling, plus **720p (Switch handheld)** and **768p (Native 1366x768)** options.
 - **CPU / GPU overlap (automatic)**: the CPU builds the next frame while the GPU draws the current one. It is turned off automatically on CPUs with 8 threads or fewer and on AMD GPUs, where it crashed in the past (override in **F1 > Advanced Video > Compatibility**, or with `LARECOMP_GPU_OVERLAP=1` / `0`).
 - **High Core-Count Scaling (Intel Xeon & Multi-Core CPUs)**: Dynamic worker thread scaling (up to 8 parallel texture deswizzling threads on 16-24+ thread CPUs) eliminating texture streaming stutter.
 - **Dedicated GPU Memory Unlocking (Intel Arc & High-VRAM GPUs)**: Full 3.1 GB physical pool unlocked for GPUs with dedicated VRAM (such as the 12 GB Intel Arc B580 Battlemage), preventing memory thrashing.
@@ -130,11 +129,11 @@ The game's ARM64 machine code is translated ahead-of-time (AOT) into C and compi
 
 ## Quick Start (Playing)
 
-1. Download the latest release from the [Releases](https://github.com/fabioschmidt01/PokeL-ARecomp/releases/latest) page (`PokeL-ARecomp-windows-x64.zip` for Windows, or `.AppImage` for Linux).
-2. Extract the archive into a writable folder (e.g. `C:\Games\PokeL-ARecomp`).
+1. Download the latest release from the [Releases](https://github.com/fabioschmidt01/PokeL-ARecomp/releases/latest) page (`PokeLA-Victor-windows-x64.zip` for Windows, or `.AppImage` for Linux).
+2. Extract the archive into a writable folder (e.g. `C:\Games\PokeLA-Victor`).
 3. Prepare your game files:
    - Base game (`.nsp` or `.xci`), the **1.1.1 update** (`.nsp`), and your `prod.keys` dumped from your console.
-4. Launch `PokeL-ARecomp.exe` (or `./plarecomp.AppImage`).
+4. Launch `PokeLA-Victor.exe` (or `./PokeLA-Victor-*.AppImage`).
 5. In the start screen, choose your game folder and click **Set up the game**.
 6. The initial static recompilation takes 10 to 25 minutes depending on your CPU core count (this occurs **only once**).
 7. Click **Play** and enjoy exploring Hisui!
@@ -144,18 +143,18 @@ The game's ARM64 machine code is translated ahead-of-time (AOT) into C and compi
 ## FAQ
 
 - **The sound is very quiet / there's hiss on the title screen.** Known issue ([#17](https://github.com/fabioschmidt01/PokeL-ARecomp/issues/17)): the game's mix comes out lower than it should. Turn **F1 > Audio > Volume** above 100% (it goes up to 800%, with a limiter so loud moments don't distort).
-- **Grey boxes around *Strong / Agile Style* text.** Known issue ([#26](https://github.com/fabioschmidt01/PokeL-ARecomp/issues/26)). If the text itself has a **dark rectangle behind it**, that comes from a translation mod's image, not from PokeL-ARecomp: turn the mod off in **Mods** on the start screen to compare.
+- **Grey boxes around *Strong / Agile Style* text.** Fixed in **PokeLA-Victor v0.0.1** via NVN AlphaTest emulation. If any text still has a **dark rectangle behind it**, that can come from a translation mod's image — turn the mod off in **Mods** on the start screen to compare.
 - **Turn off the Discord status:** **F1 > Game > Discord status**.
-- **Where are the logs?** In the **`logs`** folder next to `PokeL-ARecomp.exe` (Linux AppImage: `~/.local/share/plarecomp/logs`). `PokeL-ARecomp.log` is the newest run.
+- **Where are the logs?** In the **`logs`** folder next to `PokeLA-Victor.exe` (Linux AppImage: `~/.local/share/plarecomp/logs`). `PokeLA-Victor.log` (or `PokeL-ARecomp.log`) is the newest run.
 - **The game won't start / the graphics driver crashed.** Update your graphics card's driver from the vendor's site (NVIDIA / AMD / Intel), not Windows Update: old drivers are the most common cause. Then delete the `cache` folder next to the exe and try again.
 - **The game code build failed.** Turn code cheats off (F1 > Cheats) and try again; check there are ~4 GB free. If it keeps failing, open an issue with the newest log.
 
 ## Reporting a Bug
 
-PokeL-ARecomp now has a **basic built-in bug report** (🆕 v0.27):
+PokeLA-Victor includes a **built-in bug report** (from PokeLA-Recomp 0.27.2):
 
 - **If the game crashes:** the crash window has a **Report on GitHub** button. One click gathers your `larecomp.ini`, the logs and your PC's details (version, OS, CPU, RAM, GPU and driver) into `logs/report-<date>/`, opens that folder and opens a new GitHub issue already filled in. **Drag the files from that folder into the issue** and add what you were doing. Nothing is sent by itself: you see everything before posting.
-- **Any other bug** (graphics, sound, controls...): open a [new issue](https://github.com/fabioschmidt01/PokeL-ARecomp/issues) and attach `larecomp.ini` and the newest `lasrecomp*.log` from the **`logs`** folder next to `PokeL-ARecomp.exe`. A screenshot (**F12**) helps a lot.
+- **Any other bug** (graphics, sound, controls...): open a [new issue](https://github.com/fabioschmidt01/PokeL-ARecomp/issues) and attach `larecomp.ini` and the newest log from the **`logs`** folder next to `PokeLA-Victor.exe`. A screenshot (**F12**) helps a lot.
 - Turn cheats off and say which mods you use: many bugs come from them.
 
 ## Controls
@@ -179,7 +178,7 @@ This project stands on the shoulders of giants. We express our deepest gratitude
 
 - **[Peiikai](https://github.com/peiikai)**: Creator of [LAS Recomp](https://github.com/peiikai/LASRecomp), who invented the static recompilation architecture, ARM64-to-C ahead-of-time code translation pipeline, fast-memory execution model, and Maxwell-to-SPIR-V shader translation.
 - **[Hexveil404](https://github.com/Hexveil404)**: Creator of [PokeZ-ARecomp](https://github.com/Hexveil404/PokeZ-ARecomp), who extended LAS Recomp to modern Pokémon engine architectures, developed custom Switch OS HLE services, and proved that full Switch Pokémon titles can run natively on PC.
-- **fabioschmidt01 & Antigravity**: Architecture, Intel Xeon multi-threading, Intel Arc B580 tuning, Intel XeSS integration, HUD decoupling, and the Pokémon Legends: Arceus & Violet ports.
+- **[fabioschmidt01 & Antigravity](https://github.com/fabioschmidt01/PokeL-ARecomp)**: Creators of **PokeLA-Recomp** (0.27.2), which **PokeLA-Victor** is forked and picked from — architecture, Intel Xeon multi-threading, Intel Arc B580 tuning, Intel XeSS integration, HUD decoupling, and the Pokémon Legends: Arceus & Violet ports.
 - **[didslima](https://github.com/didslima)**: Ultrawide (21:9 / 32:9) support ([#6](https://github.com/fabioschmidt01/PokeL-ARecomp/pull/6)): the Hor+ / Vert+ camera fix in the game's own projection builder, the HUD kept in its 16:9 layout, the automated projection tests, and validation on a real 32:9 monitor.
 - **[yande111](https://github.com/yande111)**: GPU performance on dedicated graphics cards ([#31](https://github.com/fabioschmidt01/PokeL-ARecomp/pull/31), [#42](https://github.com/fabioschmidt01/PokeL-ARecomp/pull/42)): draws reading the game's memory through a device-local copy instead of across PCIe, and a transform feedback mirror sized for the game's skinning arena, with per-draw GPU timings and validation-layer checks.
 - **[Thealexbarney](https://github.com/Thealexbarney)**: Creator of [LibHac](https://github.com/Thealexbarney/LibHac), used by the start screen to read `.nsp` / `.xci` dumps and merge the update (BKTR).
@@ -190,4 +189,4 @@ This project stands on the shoulders of giants. We express our deepest gratitude
 
 ## Legal Notice
 
-*PokeL-ARecomp* is a fan-created research and preservation project. It is **not** endorsed, affiliated with, or sponsored by Nintendo, Game Freak, Creatures Inc., or The Pokémon Company. *Pokémon* and *Pokémon Legends: Arceus* are registered trademarks of their respective owners. No proprietary Nintendo code, game binaries, textures, models, or font files are distributed in this repository.
+*PokeLA-Victor* is a fan-created research and preservation project picked from *PokeLA-Recomp 0.27.2*. It is **not** endorsed, affiliated with, or sponsored by Nintendo, Game Freak, Creatures Inc., or The Pokémon Company. *Pokémon* and *Pokémon Legends: Arceus* are registered trademarks of their respective owners. No proprietary Nintendo code, game binaries, textures, models, or font files are distributed in this repository.

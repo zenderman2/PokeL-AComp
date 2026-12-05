@@ -588,9 +588,10 @@ static void tab_display(bool in_game) {
     // (up to 4x: 7680 x 4320, 8K - more only ran out of GPU memory, and sat next to 75% in the list)
     // (Match display in the middle: left from it 75% / 50% / 25%, right Dynamic then 1x-4x; user 2026-10-11)
     const char *res[] = {"25%", "50%", "75%", TR("Match display", "Igual à tela"), TR("Dynamic", "Dinâmica"),
-                         TR("720p (Switch handheld)", "720p (Switch portátil)"), "1x",
+                         TR("720p (Switch handheld)", "720p (Switch portátil)"),
+                         TR("768p (Native 1366x768)", "768p (Nativa 1366x768)"), "1x",
                          TR("1.5x (experimental)", "1.5x (experimental)"), "2x", "3x", "4x"};
-    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, RES_720, 1, RES_X15, 2, 3, 4};
+    static const int res_mode[] = {RES_Q25, RES_Q50, RES_Q75, RES_MATCH, RES_DYNAMIC, RES_720, RES_768, 1, RES_X15, 2, 3, 4};
     enum { RES_MATCH_AT = 3 };
     enum { NRES = sizeof res_mode / sizeof res_mode[0] };
     {
@@ -993,9 +994,9 @@ static void tab_quit(float scale, bool in_game) {
         ask = 0;
     const char *lost = in_game ? TR("\n\nProgress since your last save is lost.", "\n\nO progresso desde o último save se perde.") : "";
     char d1[300], d2[300];
-    snprintf(d1, sizeof d1, "%s%s", TR("Leaves the game and goes back to the PokeL-ARecomp start screen.",
-                                       "Sai do jogo e volta para a tela inicial do PokeL-ARecomp."), lost);
-    snprintf(d2, sizeof d2, "%s%s", TR("Closes PokeL-ARecomp.", "Fecha o PokeL-ARecomp."), lost);
+    snprintf(d1, sizeof d1, "%s%s", TR("Leaves the game and goes back to the PokeLA-Victor start screen.",
+                                       "Sai do jogo e volta para a tela inicial do PokeLA-Victor."), lost);
+    snprintf(d2, sizeof d2, "%s%s", TR("Closes PokeLA-Victor.", "Fecha o PokeLA-Victor."), lost);
     opt_begin("##quit", scale);
     opt_section(TR("Quit", "Sair"));
     if (!ask) {
@@ -1039,9 +1040,9 @@ static void tab_game(void) {
                       "Sair > Tela inicial, depois Jogar. (Um mod de tradução, como o PT-BR, vai em Mods na tela inicial.)"));
     }
     opt_toggle(TR("Discord status", "Status no Discord"), &g_settings.discord, true,
-               TR("Shows \"Playing PokeL-ARecomp\" on your Discord profile while the game runs (Discord must be open). "
+               TR("Shows \"Playing PokeLA-Victor\" on your Discord profile while the game runs (Discord must be open). "
                   "Turning it on again takes effect at the next start.",
-                  "Mostra \"Jogando PokeL-ARecomp\" no seu perfil do Discord enquanto o jogo roda (o Discord precisa estar "
+                  "Mostra \"Jogando PokeLA-Victor\" no seu perfil do Discord enquanto o jogo roda (o Discord precisa estar "
                   "aberto). Ligar de novo vale a partir da próxima vez que abrir o jogo."));
     opt_section(TR("Draw Distance & Hisui World", "Distância de Visão e Mundo de Hisui"));
     {
@@ -1496,7 +1497,7 @@ static void perfmon_draw(const ImVec2 &display, float scale) {
                      ram_c(0.80f, 0.45f, 0.70f, 1.0f), fps_c(0.95f, 0.95f, 0.95f, 1.0f),
                      wait_c(0.93f, 0.76f, 0.33f, 1.0f), pic_c(0.62f, 0.70f, 0.95f, 1.0f);
 
-        ImGui::TextDisabled("%s", TR("PLA Recomp 0.0.19, game 1.1.1", "PLA Recomp 0.0.19, jogo 1.1.1"));
+        ImGui::TextDisabled("%s", TR("PokeLA-Victor 0.0.1, game 1.1.1", "PokeLA-Victor 0.0.1, jogo 1.1.1"));
 
         if (ImGui::BeginTable("##perft", 4, ImGuiTableFlags_SizingFixedFit)) {
             float w0 = ImGui::CalcTextSize(TR("Frame", "Quadro")).x + 8.0f * scale;

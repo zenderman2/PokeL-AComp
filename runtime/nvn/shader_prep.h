@@ -42,6 +42,7 @@ typedef struct {
     uint8_t a2c;             // alpha to coverage
     uint8_t topo;            // primitive class: 0 points, 1 lines, 2 triangles
     uint8_t poly_fill;       // filled polygons (0: lines)
+    uint8_t alpha_test;      // NVN alpha test compare op (1..7; 0/8=off)
     uint32_t local[3];       // compute: local size
 } ShaderRec;
 

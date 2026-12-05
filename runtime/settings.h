@@ -5,7 +5,7 @@
 #include <stdint.h>
 
 enum { ASPECT_UNLOCKED = 0, ASPECT_ORIGINAL = 1 };
-enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12, RES_X15 = 13, RES_720 = 14 };
+enum { RES_MATCH = 0, /* 1..8 = 1x..8x */ RES_DYNAMIC = 9, RES_Q75 = 10, RES_Q25 = 11, RES_Q50 = 12, RES_X15 = 13, RES_720 = 14, RES_768 = 15 };
 // (11 was 67% of the display: larecomp.ini "67%" now loads as RES_Q75)
 enum { UPSCALE_BILINEAR = 0, UPSCALE_METALFX = 1 /* macOS */, UPSCALE_FSR1 = 2 /* Windows: AMD FSR 1 */, UPSCALE_XESS = 3 /* Intel XeSS */ };
 #ifdef __APPLE__
@@ -56,7 +56,7 @@ typedef struct {
     bool reverb;         // room reverb effect
     bool movie_audio;
     bool show_fps;
-    bool discord;  // Discord Rich Presence: "Playing PokeL-ARecomp" on the player's profile (runtime/discord_presence.c)
+    bool discord;  // Discord Rich Presence: "Playing PokeLA-Victor" on the player's profile (runtime/discord_presence.c)
     bool fps60;  // Pokémon Z-A: its frame clock at 1/60 s per frame (runtime/hle/framepace.c)
     bool framegen;  // Frame generation: interpolate intermediate frames (90-120 fps) via optical flow & temporal pacing
     bool hud_decoupling; // HUD Decoupling: isolate 3D scene from 2D interface via hdr_snapshot for clean interpolation
