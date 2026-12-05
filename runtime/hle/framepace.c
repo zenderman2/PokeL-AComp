@@ -12,6 +12,7 @@
 //   LARECOMP_FRAME_STEPS_MAX maximum steps per frame (default 4: after a long stall the game doesn't jump ahead)
 //   LARECOMP_FORCE_STEPS=<n> (test) always n
 #include <stdlib.h>
+#include <string.h>
 
 #include "../hle.h"
 
@@ -122,6 +123,8 @@ bool rt_pla_is_60fps(void) {
 // By supplying the real wall-clock frame duration in nanoseconds (clamped to [16.67 ms, 50.0 ms] when 60 FPS is on),
 // PLA runs at 1.0x normal speed at 60 FPS (no 2x speed-up) AND stays at 1.0x speed if FPS dips below 60 (no slow-motion),
 // matching TotK Recomp's dynamic delta-time behavior.
+static _Atomic uint64_t g_pla_cur_dt_ns = 0x01fca056ull;
+
 static uint64_t pla_frame_dt_ns(uint32_t slot, uint64_t default_ns) {
     bool fps60 = rt_pla_is_60fps();
     uint64_t target_ns = fps60 ? 0x00fe502bull : (default_ns ? default_ns : 0x01fca056ull);
@@ -135,6 +138,7 @@ static uint64_t pla_frame_dt_ns(uint32_t slot, uint64_t default_ns) {
     if (!fps60) {
         last_ns = 0;
         cur_dt_ns = target_ns;
+        __atomic_store_n(&g_pla_cur_dt_ns, cur_dt_ns, __ATOMIC_RELAXED);
         return target_ns;
     }
     if (slot == 0 || !cur_dt_ns) {
@@ -154,8 +158,69 @@ static uint64_t pla_frame_dt_ns(uint32_t slot, uint64_t default_ns) {
             if (real_ns > 50000000ull) real_ns = 50000000ull;  // floor at 20 FPS (50 ms) max step
             cur_dt_ns = cur_dt_ns ? (cur_dt_ns * 3 + real_ns) / 4 : real_ns;
         }
+        __atomic_store_n(&g_pla_cur_dt_ns, cur_dt_ns, __ATOMIC_RELAXED);
     }
     return cur_dt_ns;
+}
+
+float rt_pla_dt_sec(void) {
+    if (!rt_pla_is_60fps()) return 1.0f / 30.0f;
+    uint64_t ns = __atomic_load_n(&g_pla_cur_dt_ns, __ATOMIC_RELAXED);
+    float dt = (float)((ns ? (double)ns : 16666667.0) / 1e9);
+    if (dt < (1.0f / 120.0f)) dt = 1.0f / 120.0f;
+    if (dt > 0.05f) dt = 0.05f;
+    return dt;
+}
+
+uint32_t rt_pla_dt_bits(void) {
+    if (!rt_pla_is_60fps()) return 0x3d088889u;  // exact 1/30.0f in 30 FPS mode
+    float dt = rt_pla_dt_sec();
+    uint32_t bits;
+    memcpy(&bits, &dt, sizeof(bits));
+    return bits;
+}
+
+// Convert per-frame calls on 30Hz integer counters into 30Hz steps using real delta-time.
+uint32_t rt_pla_step30_slot(uint32_t slot) {
+    if (!rt_pla_is_60fps()) return 1;
+    enum { NSLOTS = 8 };
+    static _Atomic int lock;
+    static double acc[NSLOTS];
+    if (slot >= NSLOTS) slot = 0;
+    float dt = rt_pla_dt_sec();
+    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {}
+    acc[slot] += (double)dt * 30.0;
+    uint32_t steps = (uint32_t)acc[slot];
+    acc[slot] -= (double)steps;
+    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+    return steps;
+}
+
+// Convert PLA's AI/BT per-entity +1 frame step (0x7001051868, [entity + 0x88]) into 30Hz ticks.
+// [entity + 0x84] and [entity + 0x88] are reset every active BT tick, so fractional 1/30s remainder
+// is tracked per entity pointer across frames to keep wait/cooldown timers at exact 1.0x speed.
+uint32_t rt_pla_bt_tick_inc(uint64_t entity_ptr, uint32_t prev_ticks, float dt_sec) {
+    if (!rt_pla_is_60fps()) return prev_ticks + 1u;
+    if (dt_sec <= 0.0f || dt_sec > 0.2f) dt_sec = rt_pla_dt_sec();
+    enum { NENT = 4096 };
+    static _Atomic int lock;
+    static struct { uint64_t ptr; float rem; } tab[NENT];
+    uint32_t idx = (uint32_t)((entity_ptr >> 4) ^ (entity_ptr >> 16)) & (NENT - 1);
+    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {}
+    if (tab[idx].ptr != entity_ptr) {
+        tab[idx].ptr = entity_ptr;
+        tab[idx].rem = 0.0f;
+    }
+    float rem = tab[idx].rem + dt_sec;
+    uint32_t inc = 0;
+    const float step30 = 1.0f / 30.0f;
+    while (rem >= step30) {
+        rem -= step30;
+        inc++;
+    }
+    tab[idx].rem = rem;
+    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+    return prev_ticks + inc;
 }
 
 // Game time handed out (slot 0: once per game frame), for pace_report's speed check

@@ -432,12 +432,21 @@ static const char *builtin_src(const char *name, int *stage) {
                 "}\n",
                 "layout(set = 0, binding = 0) uniform sampler2D t0;\n"
                 "layout(set = 0, binding = 1) uniform sampler2D t1;\n"
+                "layout(set = 0, binding = 2) uniform sampler2D t2;\n"
                 "layout(location = 0) out vec4 o;\n"
                 "void main() {\n"
                 "  vec2 uv = gl_FragCoord.xy * SMAA_RT_METRICS.xy;\n"
                 "  vec4 off;\n"
                 "  SMAANeighborhoodBlendingVS(uv, off);\n"
-                "  o = vec4(SMAANeighborhoodBlendingPS(uv, off, t0, t1).rgb, 1.0);\n"
+                "  vec3 aa = SMAANeighborhoodBlendingPS(uv, off, t0, t1).rgb;\n"
+                "  if (pc.b.x > 0.5) {\n"
+                "    vec3 raw = textureLod(t2, uv, 0.0).rgb;\n"
+                "    vec3 sc = textureLod(t0, uv, 0.0).rgb;\n"
+                "    float d = max(abs(raw.r - sc.r), max(abs(raw.g - sc.g), abs(raw.b - sc.b)));\n"
+                "    float is_hud = smoothstep(1.5 / 255.0, 4.0 / 255.0, d);\n"
+                "    aa = mix(aa, raw, is_hud);\n"
+                "  }\n"
+                "  o = vec4(aa, 1.0);\n"
                 "}\n"};
             size_t n = strlen(head) + strlen(smaa_hlsl_src) + strlen(mains[k]) + 1;
             src[k] = malloc(n);
@@ -601,11 +610,15 @@ static const char *builtin_src(const char *name, int *stage) {
                 "void main() {\n"
                 "  vec2 uv = gl_FragCoord.xy / pc.sz.xy;\n"
                 "  float d = depth_at(t0, uv);\n"
+                "  if (d <= 1e-6) { o = vec4(1.0); return; }\n"
                 "  vec4 P4 = wpos4(uv, d);\n"
                 "  if (abs(P4.w) < 1e-7) { o = vec4(1.0); return; }\n"
                 "  vec3 P = P4.xyz / P4.w;\n"
                 "  float dist = length(pc.cam.xyz - P);\n"
                 "  if (!(dist > 0.05 && dist < 400.0)) { o = vec4(1.0); return; }\n"  // (sky, far: open)
+                "  float radius = pc.prm.x;\n"
+                "  vec2 rUV = 0.5 * radius / (dist * pc.prj.xy);\n"  // (the radius in uv at that distance)
+                "  if (rUV.x * pc.sz.x < 1.0) { o = vec4(1.0); return; }\n"
                 "  vec3 V = (pc.cam.xyz - P) / dist;\n"
                 // the normal from the depth: on each axis the neighbour closer in depth (no smearing across edges)
                 "  vec2 px = 1.0 / pc.sz.zw;\n"
@@ -617,13 +630,11 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  if (dot(N, V) < 0.0) N = -N;\n"
                 "  if (pc.prj.z == 2.0) { o = vec4(N * 0.5 + 0.5, 1.0); return; }\n"  // (debug: the normals)
                 "  if (pc.prj.z == 3.0) { o = vec4(vec3(fract(dist / 5.0)), 1.0); return; }\n"  // (debug: 5 m bands)
-                "  float radius = pc.prm.x;\n"
-                "  vec2 rUV = 0.5 * radius / (dist * pc.prj.xy);\n"  // (the radius in uv at that distance)
-                "  if (rUV.x * pc.sz.x < 1.0) { o = vec4(1.0); return; }\n"
                 "  float falloffRange = 0.615 * radius, falloffFrom = radius * (1.0 - 0.615);\n"
                 "  float falloffMul = -1.0 / falloffRange, falloffAdd = falloffFrom / falloffRange + 1.0;\n"
                 "  float n0 = ign(gl_FragCoord.xy + pc.prm.w * 5.588238), n1 = ign(gl_FragCoord.yx * 1.37 + 17.0 + pc.prm.w * 3.1);\n"
-                "  int SLICES = int(pc.prj.w), STEPS = SLICES * 2;\n"  // (quality: 2 / 3 / 4 slices)
+                "  int lvl = int(pc.prj.w);\n"
+                "  int SLICES = lvl >= 4 ? 3 : 2, STEPS = lvl >= 4 ? 5 : lvl == 3 ? 4 : 3;\n"
                 "  float vis = 0.0;\n"
                 "  for (int s = 0; s < SLICES; s++) {\n"
                 "    float phi = (float(s) + n0) * PI / float(SLICES);\n"
@@ -680,16 +691,22 @@ static const char *builtin_src(const char *name, int *stage) {
             static const char body[] =
                 "void main() {\n"
                 "  vec2 uv = gl_FragCoord.xy / pc.sz.xy;\n"
-                "  vec4 c4 = wpos4(uv, depth_at(t1, uv));\n"
+                "  float d0 = depth_at(t1, uv);\n"
+                "  if (d0 <= 1e-6) { o = vec4(1.0); return; }\n"
+                "  vec4 c4 = wpos4(uv, d0);\n"
                 "  if (abs(c4.w) < 1e-7) { o = vec4(1.0); return; }\n"
                 "  float cd = length(c4.xyz / c4.w - pc.cam.xyz);\n"
+                "  if (cd > 400.0) { o = vec4(1.0); return; }\n"
+                "  const ivec2 offs[9] = ivec2[9](ivec2(0,0), ivec2(-1,-1), ivec2(1,-1), ivec2(-1,1), ivec2(1,1), ivec2(-2,0), ivec2(2,0), ivec2(0,-2), ivec2(0,2));\n"
                 "  float sum = 0.0, wsum = 0.0;\n"
-                "  for (int y = -2; y <= 2; y++) for (int x = -2; x <= 2; x++) {\n"
-                "    vec2 u = uv + vec2(x, y) / pc.sz.xy;\n"
+                "  ivec2 lim = ivec2(pc.sz.xy) - 1;\n"
+                "  for (int i = 0; i < 9; i++) {\n"
+                "    ivec2 o2 = offs[i];\n"
+                "    vec2 u = uv + vec2(o2) / pc.sz.xy;\n"
                 "    vec4 p4 = wpos4(u, depth_at(t1, u));\n"
                 "    float sd = abs(p4.w) < 1e-7 ? 1e9 : length(p4.xyz / p4.w - pc.cam.xyz);\n"
-                "    float w = exp(-abs(sd - cd) / (0.03 * cd + 0.01)) * (1.0 / (1.0 + float(x * x + y * y) * 0.25));\n"
-                "    sum += texelFetch(t0, clamp(ivec2(gl_FragCoord.xy) + ivec2(x, y), ivec2(0), ivec2(pc.sz.xy) - 1), 0).r * w;\n"
+                "    float w = exp(-abs(sd - cd) / (0.03 * cd + 0.01)) * (1.0 / (1.0 + float(o2.x * o2.x + o2.y * o2.y) * 0.25));\n"
+                "    sum += texelFetch(t0, clamp(ivec2(gl_FragCoord.xy) + o2, ivec2(0), lim), 0).r * w;\n"
                 "    wsum += w;\n"
                 "  }\n"
                 "  o = vec4(sum / max(wsum, 1e-6), 0.0, 0.0, 1.0);\n"
@@ -709,8 +726,11 @@ static const char *builtin_src(const char *name, int *stage) {
                 "  vec2 uv = gl_FragCoord.xy / pc.sz.zw;\n"  // (sz.zw: the lit image's size here)
                 // depth-aware upsampling: of the 4 half-size AO texels around, those at this pixel's distance count
                 // (a background texel's AO doesn't spill onto a character's arm in front of it)
-                "  vec4 c4 = wpos4(uv, depth_at(t1, uv));\n"
+                "  float d0 = depth_at(t1, uv);\n"
+                "  if (d0 <= 1e-6 && pc.prj.z < 2.0) { o = vec4(1.0); return; }\n"
+                "  vec4 c4 = wpos4(uv, d0);\n"
                 "  float cd = abs(c4.w) < 1e-7 ? 1e9 : length(c4.xyz / c4.w - pc.cam.xyz);\n"
+                "  if (cd > 400.0 && pc.prj.z < 2.0) { o = vec4(1.0); return; }\n"
                 "  vec2 hp = uv * pc.sz.xy - 0.5, b = floor(hp), fr = hp - b;\n"
                 "  float v = 0.0, ws = 0.0;\n"
                 "  for (int k = 0; k < 4; k++) {\n"

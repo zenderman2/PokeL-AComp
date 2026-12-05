@@ -959,7 +959,7 @@ static Job *jobs_head, *jobs_tail;
 static pthread_mutex_t jobs_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t jobs_cond = PTHREAD_COND_INITIALIZER;
 // when each thread's current job started (0: idle) - wait_built says which one a stalled draw is stuck behind
-#define MAX_WORKERS 16
+#define MAX_WORKERS 32
 static _Atomic uint64_t worker_t0[MAX_WORKERS + 1], translator_t0;  // (+1: the urgent builds, run_queued_now)
 static _Atomic int nworkers;
 static _Atomic uint64_t builds_done;  // (shaders / pipelines built, all session: renderer_shader_builds)
@@ -1044,7 +1044,7 @@ static void run_job(void (*fn)(void *), void *arg, _Atomic int *state) {
         // first entry into an area builds dozens of pipelines at once: use most of the CPU (draws wait for them)
         int n = plat_cpu_count();  // (the process's affinity mask: a process held to a few cores, few workers)
         if (n <= 0) n = SDL_GetNumLogicalCPUCores();
-        n -= 4;
+        n -= (n > 8 ? 2 : 1);
         if (n < 4) n = 4;
         if (n > MAX_WORKERS) n = MAX_WORKERS;
         nworkers = n;
@@ -3275,13 +3275,20 @@ void vk_alias_texture_destroyed(NvnTexture *t) {
 // copies that opaque - edge anti-aliased on the way, so not the same pixels - into the image it presents, and draws the
 // HUD over it with blending. After an opaque draw into an image that has been presented, that image is copied
 // (hdr_snapshot, two: the game alternates two such images): what differs from the copy when it is shown is the HUD.
-static struct { NvnTexture *shown; TexBackend img; } hdr_snaps[2];
+extern uint64_t vk_frame_counter(void);
+static struct { NvnTexture *shown; TexBackend img; uint64_t frame; } hdr_snaps[2];
 static TexBackend *hdr_game;  // (vk_present_draw: this frame's game image, its place in the window, uv crop and flip)
 static float hdr_place[9];
 static void hdr_snapshot(NvnTexture *t);
 static TexBackend *hdr_snap_of(TexBackend *shown) {
     for (int i = 0; i < 2; i++)
         if (hdr_snaps[i].shown && hdr_snaps[i].shown->backend == shown && hdr_snaps[i].img.image) return &hdr_snaps[i].img;
+    return NULL;
+}
+static TexBackend *hdr_snap_of_frame(TexBackend *shown, uint64_t frame) {
+    for (int i = 0; i < 2; i++)
+        if (hdr_snaps[i].shown && hdr_snaps[i].shown->backend == shown && hdr_snaps[i].img.image && hdr_snaps[i].frame == frame)
+            return &hdr_snaps[i].img;
     return NULL;
 }
 static NvnTexture *mv_depth;  // (mv_note_draw below)
@@ -6742,6 +6749,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     snap_reason = "compute"; snapshots_invalidate(NULL);
     if (!st.program || !gx || !gy || !gz) return;
     CsProg *cp = compute_program(st.program);
+    if (cp && atomic_load(&cp->p.state) == 0) wait_scene(&cp->p.state);
     if (!cp || atomic_load(&cp->p.state) != 1) { SKIP_CS(!cp ? SK_NO_STAGES : atomic_load(&cp->p.state) == 2 ? SK_CS_FAILED : SK_CS_BUILDING); return; }
     {   // LARECOMP_SKIP_CS=<code address hex> (debug): skip that compute shader's dispatches, to see what it does
         static uint64_t skip = ~0ull;
@@ -6764,6 +6772,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     snap_apply(5, 0xFFFF);  // (overlap) every bound slot: the probe / copy decision per range, before gfast and the sets read the table
     vk_end_pass();
     VkCommandBuffer cb = vk_cmd();
+    if (xm_back_n) xm_copy_back(cb);
     vk_full_barrier(cb);
     gp_mark(cb, "dispatch %ux%ux%u (local %ux%ux%u) cs %llx gmem %d", gx, gy, gz, cp->local[0], cp->local[1], cp->local[2],
             (unsigned long long)st.program->stages[5].code_addr, cp->si->uses_gmem);
@@ -7064,15 +7073,15 @@ static bool wait_scene(_Atomic int *state) {
     if (atomic_load(state) == 0) queued_job(state, false, NULL);  // (its build next: skipped for a frame or two, not until
                                                              // the whole queue is done; 2: failed, nothing queued)
     static double budget_ms = -1;
-    if (budget_ms < 0) budget_ms = ENV("LARECOMP_VK_SCENE_WAIT_MS") ? atof(ENV("LARECOMP_VK_SCENE_WAIT_MS")) : 12;
+    if (budget_ms < 0) budget_ms = ENV("LARECOMP_VK_SCENE_WAIT_MS") ? atof(ENV("LARECOMP_VK_SCENE_WAIT_MS")) : 4;
     static uint64_t frame = ~0ull, spent_ns;
     uint64_t f = renderer_present_count();
     if (f != frame) frame = f, spent_ns = 0;
     uint64_t left = (uint64_t)(budget_ms * 1e6) > spent_ns ? (uint64_t)(budget_ms * 1e6) - spent_ns : 0;
-    if (left > 6000000ull) left = 6000000ull;
+    if (left > 2500000ull) left = 2500000ull;
     if (!left) return false;
     uint64_t t0 = SDL_GetTicksNS(), now = t0;
-    while (atomic_load(state) == 0 && (now = SDL_GetTicksNS()) - t0 < left) SDL_DelayPrecise(100000);
+    while (atomic_load(state) == 0 && (now = SDL_GetTicksNS()) - t0 < left) SDL_DelayPrecise(50000);
     spent_ns += now - t0;
     stat_scene_wait_ns += now - t0;
     return atomic_load(state) == 1;
@@ -7133,8 +7142,25 @@ static bool wait_built(_Atomic int *state, const CmdRec *r, bool indexed, bool p
     }
     return atomic_load(state) == 1;
 }
+static void xm_flush_if_needed(bool force) {
+    if (!xm_back_n) return;
+    if (!force) {
+        bool reads_xm = false;
+        for (int sg = 0; sg < 2 && !reads_xm; sg++)
+            for (int i = 0; i < 16 && !reads_xm; i++)
+                if (st.sbuf[sg][i].addr && st.sbuf[sg][i].size && xm_inside(st.sbuf[sg][i].addr, st.sbuf[sg][i].size))
+                    reads_xm = true;
+        for (int i = 0; i < 16 && !reads_xm; i++)
+            if (st.vbuf[i].addr && st.vbuf[i].size && xm_inside(st.vbuf[i].addr, st.vbuf[i].size))
+                reads_xm = true;
+        if (!reads_xm) return;
+    }
+    vk_end_pass();
+    xm_copy_back(vk_cmd());
+}
 static void draw(CmdRec *r, bool indexed) {
     PROF_T0();
+    xm_flush_if_needed(!xfb_on);
     if (xfb_on) {
         xfb_note();
         // the transform feedback buffers are GPU-written: never served from the vertex cache's CPU-side copies (later
@@ -7153,8 +7179,8 @@ static void draw(CmdRec *r, bool indexed) {
                 (unsigned long long)xfb_addr[2], (unsigned long long)xfb_size[2]);
     }
     draw_(r, indexed);
-    if ((g_vk.hdr || (g_settings.framegen && g_settings.hud_decoupling)) && st.rt.color[0] && !st.color_state[0] &&
-        st.rt.color[0]->backend && ((TexBackend *)st.rt.color[0]->backend)->presented)
+    if ((g_vk.hdr || ((g_settings.framegen || g_settings.antialias == AA_SMAA) && g_settings.hud_decoupling)) &&
+        st.rt.color[0] && !st.color_state[0] && st.rt.color[0]->backend && ((TexBackend *)st.rt.color[0]->backend)->presented)
         hdr_snapshot(st.rt.color[0]);  // (the game's picture in the image it shows, before the HUD over it)
     PROF_ADD(prof_draw);
 }
@@ -8088,6 +8114,7 @@ static bool ind_args_bad(const uint32_t *p, uint64_t pa, bool elements) {
 // Count (mode, index type, index buffer, indirect, count buffer, max draws, stride). (Parameters a compute pass of the
 // same submission writes are not ready yet here: they come from the previous one.)
 static void draw_indirect(CmdRec *r) {
+    xm_flush_if_needed(true);
     bool elements = r->op == CMD_DRAW_ELEMENTS_INDIRECT || r->op == CMD_MULTI_DRAW_ELEMENTS_INDIRECT_COUNT;
     bool multi = r->op == CMD_MULTI_DRAW_ARRAYS_INDIRECT_COUNT || r->op == CMD_MULTI_DRAW_ELEMENTS_INDIRECT_COUNT;
     int k = elements ? 3 : 1;  // the indirect buffer's argument
@@ -8189,6 +8216,7 @@ static void copy_buffer_to_texture(uint64_t src, const TexRefRec *dst) {
     if (!t || !src) return;
     alias_before_write(t, 0, "upload");
     vk_end_pass();
+    if (xm_back_n) xm_copy_back(vk_cmd());
     const FormatInfo *fi;
     int32_t rg[6];
     int level;
@@ -8231,6 +8259,7 @@ static void copy_texture_to_buffer(const TexRefRec *src, uint64_t dst) {
     if (!t || !dst || dst < GUEST_LO) return;
     t = alias_read(t);
     vk_end_pass();
+    if (xm_back_n) xm_copy_back(vk_cmd());
     const FormatInfo *fi;
     int32_t rg[6];
     int level;
@@ -9491,16 +9520,20 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, float fx, flo
     // F1 Sharpening (FSR 1's RCAS, settings.h SHARPEN_*): RCAS's strength in stops (0: strongest; < 0: none). Auto:
     // AMD's default 0.2 after an FSR upscale only, as before; Low / Medium / High also after the box downscale or on
     // the image at its own size.
-    static const float stops[SHARPEN_N] = {0.2f, -1, 1.0f, 0.5f, 0.1f};
+    static const float stops[SHARPEN_N] = {0.15f, -1, 1.0f, 0.5f, 0.1f};
     int sm = g_settings.sharpen >= 0 && g_settings.sharpen < SHARPEN_N ? g_settings.sharpen : SHARPEN_AUTO;
-    float sharp = sm == SHARPEN_AUTO && !fsr ? -1 : stops[sm];
+    float sharp = stops[sm];
     if (!smaa && !fsr && !down && sharp < 0) return v;
     extern void vk_frame_suspend(void);
     extern void vk_frame_resume(void);
     vk_frame_suspend();
     if (smaa) {  // SMAA 1x: luma edges -> blending weights -> neighbourhood blending
+        // When a pre-HUD scene snapshot exists, run SMAA on the 3D scene only and keep UI text / HUD pixels untouched.
+        TexBackend *sb = g_settings.hud_decoupling ? hdr_snap_of_frame(b, vk_frame_counter()) : NULL;
+        VkImageView scene_v = sb ? post_view(sb) : VK_NULL_HANDLE;
+        VkImageView smaa_src = scene_v ? scene_v : v;
         float w = (float)b->width, h = (float)b->height;
-        float m[8] = {1.0f / w, 1.0f / h, w, h};
+        float m[8] = {1.0f / w, 1.0f / h, w, h, scene_v ? 1.0f : 0.0f, 0, 0, 0};
         TexBackend *edges = post_image(0, b->width, b->height), *weights = post_image(1, b->width, b->height);
         TexBackend *out = post_image(2, b->width, b->height);
         // Dynamic resolution: only the contents' part, and 64 pixels past it (the edge searches reach 2 x 16 pixels, so
@@ -9509,12 +9542,12 @@ static VkImageView post_process(VkCommandBuffer cb, TexBackend *b, float fx, flo
         // (g_vk.smaa_stencil, integrated GPUs) the weights only where the edge pass found edges (its shader discards
         // the others), as SMAA's reference integration does with a stencil
         TexBackend *sten = g_vk.smaa_stencil ? smaa_stencil_image(cb, b->width, b->height) : NULL;
-        VkImageView in[3] = {v};
+        VkImageView in[3] = {smaa_src};
         post_pass_ex(cb, "smaa_edge.frag", in, 1, edges, m, true, sten, 1);
         VkImageView wi[3] = {post_view(edges), smaa_lut(0), smaa_lut(1)};
         post_pass_ex(cb, "smaa_weight.frag", wi, 3, weights, m, true, sten, 2);
-        VkImageView bi[3] = {v, post_view(weights)};
-        post_pass(cb, "smaa_blend.frag", bi, 2, out, m, false);
+        VkImageView bi[3] = {smaa_src, post_view(weights), v};
+        post_pass(cb, "smaa_blend.frag", bi, 3, out, m, false);
         post_area_w = post_area_h = 0;
         v = post_view(out);
     }
@@ -9706,6 +9739,7 @@ static void hdr_snapshot(NvnTexture *t) {
     static int next;
     int k = hdr_snaps[0].shown == t ? 0 : hdr_snaps[1].shown == t ? 1 : !hdr_snaps[0].shown ? 0 : !hdr_snaps[1].shown ? 1 : (next ^= 1);
     hdr_snaps[k].shown = t;
+    hdr_snaps[k].frame = vk_frame_counter();
     TexBackend *d = &hdr_snaps[k].img;
     VkFormat f = b->format == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_UNORM : b->format == VK_FORMAT_B8G8R8A8_SRGB ? VK_FORMAT_B8G8R8A8_UNORM : b->format;
     if (d->image && (d->width != b->width || d->height != b->height || d->format != f)) {
@@ -9727,6 +9761,7 @@ static void hdr_snapshot(NvnTexture *t) {
     }
     vk_end_pass();
     VkCommandBuffer cb = vk_cmd();
+    if (xm_back_n) xm_copy_back(cb);
     vk_full_barrier(cb);
     VkImageCopy c = {.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1},
                      .extent = {b->width, b->height, 1}};
@@ -10097,12 +10132,10 @@ static void exec_list(uint64_t handle, int depth) {
         case CMD_BEGIN_XFB: xfb_on = true; stat_xfb_sessions++; break;
         case CMD_END_XFB: {
             xfb_on = false;
-            // the mirror's output, to the heap right away: shaders read it there as storage (e.g. the characters'
-            // shading - left for the submission's end, cutscenes drew them black and scenery vanished)
-            if (xm_back_n) { vk_end_pass(); xm_copy_back(vk_cmd()); }
             static int nlog = -1;  // (debug) LARECOMP_LOG_XFB_DATA=<n>: the first entries of n sessions' buffers, as written
             if (nlog < 0) nlog = ENV("LARECOMP_LOG_XFB_DATA") ? atoi(ENV("LARECOMP_LOG_XFB_DATA")) : 0;
             if (nlog > 0 && renderer_present_count() > 600 && gmem_buf) {
+                if (xm_back_n) { vk_end_pass(); xm_copy_back(vk_cmd()); }
                 nlog--;
                 vk_end_pass();
                 for (int b = 0; b < 3; b++) {

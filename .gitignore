@@ -37,3 +37,5 @@ third_party/xess/doc/
 # screenshots taken in game (F10): game images, never committed
 /screenshots/
 .novel/
+
+PokeL-ARecomp

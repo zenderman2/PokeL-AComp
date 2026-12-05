@@ -96,9 +96,88 @@ def _pla_proj_aspect(gen, a):
             f'  /* {a:#x}: ldr s8, [x19, #0x240] (camera aspect; s0 = fovy / 2) */')
 
 
+def _pla_const_dt_sec(gen, a):
+    """Replace hardcoded 1/30.0f (0x3d088889) fixed-step loads with dynamic frame delta-time at 60 FPS."""
+    w_prev = struct.unpack_from('<I', gen.nso.image, a - 4 - gen.base)[0]
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    reg = w & 0x1f
+    assert (w_prev & 0xffffffe0) == 0x52911120, (hex(a - 4), hex(w_prev))  # mov wR, #0x8889
+    assert (w & 0xffffffe0) == 0x72a7a100, (hex(a), hex(w))                 # movk wR, #0x3d08, lsl #16
+    assert (w_prev & 0x1f) == reg, (hex(a), hex(w_prev), hex(w))
+    return (f'{{ extern _Bool rt_pla_is_60fps(void); extern uint32_t rt_pla_dt_bits(void); '
+            f'c->x[{reg}] = rt_pla_is_60fps() ? (uint64_t)rt_pla_dt_bits() '
+            f': ((c->x[{reg}] & 0xffffull) | (0x3d08ull << 16)); }}'
+            f'  /* {a:#x}: movk w{reg}, #0x3d08, lsl #16 -> dynamic dt (1/30s at 30fps) */')
+
+
+def _pla_bt_tick_step(gen, a):
+    """Convert AI/behavior-tree per-entity +1 frame step ([x0+0x88]) into 30Hz delta-time ticks."""
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x11000508, hex(w)  # add w8, w8, #1
+    return ('{ extern _Bool rt_pla_is_60fps(void); '
+            'extern uint32_t rt_pla_bt_tick_inc(uint64_t, uint32_t, float); '
+            'if (rt_pla_is_60fps()) { float dt_; memcpy(&dt_, &c->v[8], 4); '
+            'c->x[8] = rt_pla_bt_tick_inc(c->x[0], (uint32_t)c->x[8], dt_); } '
+            'else { c->x[8] = (uint32_t)((uint32_t)c->x[8] + 1u); } }'
+            f'  /* {a:#x}: AI/BT integer tick step -> 30Hz delta-time accumulator */')
+
+
+def _pla_msg_typewriter_pace(gen, a):
+    """Pace FieldMessageWindow ([x0+0x9c]) typewriter character countdown to 30Hz at 60 FPS."""
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    w_prev = struct.unpack_from('<I', gen.nso.image, a - 4 - gen.base)[0]
+    assert w == 0xb9409c08, hex(w)       # ldr w8, [x0, #0x9c]
+    assert w_prev == 0x540000e1, hex(w_prev)  # b.ne #0x70024853c4
+    target = a + 0x18  # 0x70024853c4
+    return ('{ extern _Bool rt_pla_is_60fps(void); extern uint32_t rt_pla_step30_slot(uint32_t); '
+            f'if (rt_pla_is_60fps() && rt_pla_step30_slot(0) == 0) {{ goto L_{target:x}; }} '
+            'c->x[8] = (uint32_t)LD32(c->x[0] + 0x9c); }'
+            f'  /* {a:#x}: FieldMessageWindow typewriter countdown paced to 30Hz */')
+
+
+# Hardcoded 1/30.0f (0x3d088889) fixed-step sites converted to dynamic dt in PLA 1.1.1:
+# - Physics / AI: 0x7002af25f8 (hknpWorld), 0x7002795234 (hkaiWorld::stepWorld)
+# - Character controller / movement / mounts: 0x7001983764 (dt helper), 0x7001982934..0x700257ce3c
+# - Time-of-day, weather, water/sky shader, credits timers: 0x7001d5d688, 0x7001b48a4c..93f8, 0x70029faf90, 0x70013b33a0
+_PLA_FIXED_DT_SITES = (
+    0x70013b33a0,  # Credits / Staffroll scroll timer ([x19, #0x48c])
+    0x700167ff10,  # Elapsed timer ([x19, #0x190])
+    0x70016832c4,  # Elapsed timer ([x20, #0x1a0])
+    0x70016832e8,  # 6.0s timer ([x20, #0x198])
+    0x70016836d4,  # Elapsed timer ([x19, #0x19c])
+    0x7001982934,  # Character controller linear displacement
+    0x7001983764,  # Fixed-dt getter (used by gravity/displacement/velocity at 0x700252.., 0x70025a..)
+    0x700198e024,  # Character angular/position integration
+    0x700198ec70,  # Character rotation delta integration
+    0x7001a0baf4,  # Character speed clamp integration
+    0x7001a0bee8,  # Character velocity/displacement integration
+    0x7001a0da24,  # Character angular step integration
+    0x7001a0eea4,  # Character rotation step integration
+    0x7001a0f308,  # Character motion step arg
+    0x7001a0f49c,  # Character motion step arg (w22)
+    0x7001a0f560,  # Character motion scaled step arg
+    0x7001a17b14,  # Character position += velocity * dt
+    0x7001a17f40,  # Character deceleration integration
+    0x7001a19108,  # Character blend/IK step
+    0x7001a196c8,  # Character blend/IK step
+    0x7001b48a4c,  # Weather timer [x19, #0x254] += WeatherScale * dt
+    0x7001b48a98,  # Weather timer [x19, #0x24c] += WeatherScale * dt
+    0x7001b49008,  # Weather timer [x19, #0x24c] += WeatherScale * dt
+    0x7001b493f8,  # Weather timer [x19, #0x250] += WeatherScale * dt
+    0x7001d1b7d0,  # Entity displacement integration ([x0, #0xd0] += v * dt)
+    0x7001d5d688,  # In-game Time-of-Day clock step (calls 0x70024ac8c4)
+    0x700257ac34,  # Player/mount motion step
+    0x700257c9f8,  # Player/mount speed integration
+    0x700257ce3c,  # Player/mount displacement integration
+    0x7002795234,  # Havok AI navigation (hkaiWorld::stepWorld fixed 1/30f override)
+    0x70029faf90,  # WaterCurrentTime / Sky shader time accumulator
+    0x7002af25f8,  # Havok physics (hknpWorld fixed 1/30f override)
+)
+
+
 def pla_patches(build):
     if build.lower() == 'aee8f150dda1b5a8':
-        return {
+        p = {
             0x7002aa2780: _pla_60fps,
             0x700277bde0: _pla_frame_dt_init,
             0x7002783050: _pla_frame_dt_step,
@@ -107,5 +186,10 @@ def pla_patches(build):
             0x7002a8d750: _pla_crash_guard_null_check,
             0x7002a8d754: _pla_crash_guard_store2,
             0x7002994e2c: _pla_proj_aspect,
+            0x7001051868: _pla_bt_tick_step,
+            0x70024853ac: _pla_msg_typewriter_pace,
         }
+        for a in _PLA_FIXED_DT_SITES:
+            p[a] = _pla_const_dt_sec
+        return p
     return {}

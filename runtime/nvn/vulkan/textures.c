@@ -506,7 +506,7 @@ static void create_image(NvnTexture *t, TexBackend *b) {
     // right edge, issue #205; every window resize reallocates these images). Copies into them write only the contents'
     // part, and with LARECOMP_NO_FRAME_CLEAR the per-frame clear is skipped. LARECOMP_NEW_TARGET_FILL=<r>,<g>,<b>,<a>
     // (test): that colour instead of zeros.
-    bool clear_color = !depthfmt && b->scalable && (ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    bool clear_color = !depthfmt && (b->scalable || (t->flags & 0x48)) && (ci.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
     if (depthfmt || clear_color) {
         VkCommandBuffer cb = vk_upload_cmd();
         VkImageSubresourceRange rg = {b->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
@@ -1015,7 +1015,14 @@ static void upload_pending(TexBackend *b) {
 // plain cases (no RGB expansion, ASTC decode or texture patch) are queued here, and vk_tex_unpack_finish (exec.c
 // vk_submit_extra, before the submission) runs the queue on a few threads. LARECOMP_TEX_UNPACK_THREADS=<n>: how many
 // (default half the CPU's, at most 6; 0: on the spot, as before).
-typedef struct { const uint8_t *src; uint8_t *dst; uint32_t wb, hb, d, bpb, bh, bd, row, stride; bool linear; } Unpack;
+typedef struct {
+    const uint8_t *src; uint8_t *dst;
+    uint32_t wb, hb, d, bpb, bh, bd, row, stride;
+    bool linear;
+    uint32_t w, h;
+    uint8_t astc_bw, astc_bh;
+    bool astc_srgb;
+} Unpack;
 static Unpack *up_q;
 static size_t up_n, up_cap;
 static uint64_t up_bytes;
@@ -1031,9 +1038,10 @@ static int unpack_threads(void) {
     if (n < 0) {
         const char *e = ENV("LARECOMP_TEX_UNPACK_THREADS");
         int cores = plat_cpu_count() > 0 ? plat_cpu_count() : SDL_GetNumLogicalCPUCores();
-        // Scaled for multi-core workstations (Intel Xeon 24+ threads -> 10, 16+ -> 8, 8-thread Ryzen 3 PRO 4350G -> 4):
-        int max_t = cores >= 24 ? 10 : (cores >= 16 ? 8 : (cores >= 8 ? 4 : 3));
-        n = e ? atoi(e) : (cores / 2 < max_t ? cores / 2 : max_t);
+        int max_t = cores > 2 ? cores - 2 : cores;
+        if (max_t > 16) max_t = 16;
+        if (max_t < 2) max_t = cores >= 2 ? 2 : 1;
+        n = e ? atoi(e) : max_t;
         if (n < 0) n = 0;
         LOG("[tex] texture unpack pool: %d worker threads (%d logical CPU threads detected)\n", n, cores);
     }
@@ -1041,6 +1049,15 @@ static int unpack_threads(void) {
 }
 
 static void unpack_one(const Unpack *u) {
+    if (u->astc_bw) {
+        uint8_t *blocks = malloc((uint64_t)u->wb * u->hb * 16);
+        if (!blocks) return;
+        if (u->linear) for (uint32_t y = 0; y < u->hb; y++) memcpy(blocks + (uint64_t)y * u->wb * 16, u->src + (uint64_t)y * u->stride, u->wb * 16);
+        else tegra_deswizzle(u->src, blocks, u->wb, u->hb, 1, 16, u->bh, u->bd);
+        astc_decode_ldr(blocks, u->w, u->h, u->astc_bw, u->astc_bh, u->astc_srgb, u->dst);
+        free(blocks);
+        return;
+    }
     if (u->linear) for (uint32_t y = 0; y < u->hb; y++) memcpy(u->dst + (uint64_t)y * u->row, u->src + (uint64_t)y * u->stride, u->row);
     else tegra_deswizzle(u->src, u->dst, u->wb, u->hb, u->d, u->bpb, u->bh, u->bd);
 }
@@ -1069,7 +1086,7 @@ static void *unpack_helper(void *arg) {
 void vk_tex_unpack_finish(void) {
     if (!up_n) return;
     int n = unpack_threads();
-    if (up_bytes < (2u << 20) || n < 2) {  // (a few small ones: not worth waking anyone)
+    if ((up_bytes < (512u << 10) && up_n < 4) || up_n < 2 || n < 2) {  // (a tiny single item: not worth waking workers)
         for (size_t i = 0; i < up_n; i++) unpack_one(&up_q[i]);
     } else {
         static bool started;
@@ -1098,9 +1115,13 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     if (!t->addr || t->target == 10) return;
     uint64_t frame = vk_frame_counter();
     if (b->uploaded && b->checked_frame == frame) return;
+    static int always_full = -1, watch = -1;
+    if (always_full < 0) always_full = ENV("LARECOMP_TEX_FULLHASH") ? 1 : 0;
+    if (watch < 0) { const char *e = ENV("LARECOMP_VK_TEX_WATCH"); watch = !e || atoi(e) != 0; }
     // (a prefetched one: checked at its first use after that frame, not 1 frame in 8 - the game may have written its
-    // data after registering it - and a change found then doesn't make it dynamic)
-    if (b->uploaded && !b->dynamic && !b->prefetched && ((frame + ((uintptr_t)b >> 6)) & 7)) return;
+    // data after registering it - and a change found then doesn't make it dynamic. With OS page write-tracking on,
+    // unchanged textures exit cheaply in vk_pages_changed so modified UI/banner textures are caught immediately.)
+    if (b->uploaded && !b->dynamic && !b->prefetched && (!watch || always_full) && ((frame + ((uintptr_t)b >> 6)) & 7)) return;
     const FormatInfo *fi = t->layout.fmt;
     if (!fi || !fi->bpb) return;
     VkFmt mf = fmt_of(t->format);
@@ -1112,8 +1133,6 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     if (t->flags & 0x10) b->dynamic = true;
     if (full_hash_budget_frame != frame) { full_hash_budget_frame = frame; full_hash_budget = 4 << 20; }
     const uint8_t *mem = (const uint8_t *)(uintptr_t)t->addr;
-    static int always_full = -1;
-    if (always_full < 0) always_full = ENV("LARECOMP_TEX_FULLHASH") ? 1 : 0;
     bool full = b->dynamic || !b->uploaded || always_full;
     // (safety net: a full hash now and then. Every 600 frames - 10 s at 60 fps: since the page tracking covers the textures
     // outside the guest memory window too (exec.c pages_changed_outside), it rehashed up to 150 MB a second, finding
@@ -1132,8 +1151,6 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
     // The OS's page write tracking (exec.c vk_pages_changed, shared with the vertex cache): texture memory the CPU
     // hasn't written since the last check is not hashed at all (dynamic textures were fully hashed every frame,
     // ~2.4 MB a frame in the overworld). The periodic full hash stays as a safety net. LARECOMP_VK_TEX_WATCH=0: off.
-    static int watch = -1;
-    if (watch < 0) { const char *e = ENV("LARECOMP_VK_TEX_WATCH"); watch = !e || atoi(e) != 0; }
     bool tracked_clean = false;  // (the tracking said unwritten: a full hash that finds a change means it missed one)
     if (watch && !always_full) {
         extern int vk_pages_changed(uint64_t addr, uint64_t size, uint32_t since, uint32_t *now);
@@ -1142,10 +1159,10 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
         if (ch > 0) prof_tex_watch_written++;
         else if (ch < 0) prof_tex_watch_unknown++, prof_tex_watch_gpu += ch == -2;
         if (ch > 0 && !full && b->uploaded) {
-            // Written since the last check: the sparse sample (8 bytes in 2048) can miss the change, and the generation
-            // would be used up - the texture stale for good. A full hash when the budget allows, else the write is kept
-            // for the next check (its generation not taken) and only the sample is compared now.
-            if (full_hash_budget >= total || full_hash_budget == (4u << 20)) { full = true; TEX_BUDGET_TAKE(total); b->wgen = now; }
+            // OS page tracking confirmed a CPU write since last check: hash and re-upload right away so large
+            // streamed banners/UI textures don't stay stale behind full_hash_budget or sparse sampling.
+            full = true;
+            b->wgen = now;
         } else if (ch >= 0) {
             b->wgen = now;
             if (!ch && b->uploaded && !restyle) {
@@ -1207,13 +1224,23 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
             LevelLayout l = tegra_level(&t->layout, lv);
             if (b->astc_bw) {  // blocks -> linear block rows -> RGBA8 texels
                 const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
-                uint8_t *blocks = malloc((uint64_t)l.wb * l.hb * 16);
-                if (linear) for (uint32_t y = 0; y < l.hb; y++) memcpy(blocks + (uint64_t)y * l.wb * 16, src + (uint64_t)y * t->stride, l.wb * 16);
-                else tegra_deswizzle(src, blocks, l.wb, l.hb, 1, 16, l.block_height_log2, l.block_depth_log2);
-                if (b->tp > 0 && layer == 0) texpatch_apply(b->tp - 1, lv, blocks, l.w, l.h, l.wb * 16);
                 VkSpan s = vk_transient((uint64_t)l.w * l.h * 4, 16);
-                astc_decode_ldr(blocks, l.w, l.h, b->astc_bw, b->astc_bh, b->astc_srgb, s.ptr);
-                free(blocks);
+                Unpack u = {src, s.ptr, l.wb, l.hb, 1, 16, l.block_height_log2, l.block_depth_log2, 0, t->stride, linear,
+                            l.w, l.h, b->astc_bw, b->astc_bh, b->astc_srgb};
+                if (!(b->tp > 0 && layer == 0) && unpack_threads()) {
+                    if (up_n == up_cap) up_q = realloc(up_q, sizeof *up_q * (up_cap = up_cap ? up_cap * 2 : 256));
+                    up_q[up_n++] = u;
+                    up_bytes += (uint64_t)l.w * l.h * 4;
+                } else {
+                    uint8_t *blocks = malloc((uint64_t)l.wb * l.hb * 16);
+                    if (blocks) {
+                        if (linear) for (uint32_t y = 0; y < l.hb; y++) memcpy(blocks + (uint64_t)y * l.wb * 16, src + (uint64_t)y * t->stride, l.wb * 16);
+                        else tegra_deswizzle(src, blocks, l.wb, l.hb, 1, 16, l.block_height_log2, l.block_depth_log2);
+                        if (b->tp > 0 && layer == 0) texpatch_apply(b->tp - 1, lv, blocks, l.w, l.h, l.wb * 16);
+                        astc_decode_ldr(blocks, l.w, l.h, b->astc_bw, b->astc_bh, b->astc_srgb, s.ptr);
+                        free(blocks);
+                    }
+                }
                 VkBufferImageCopy rg = {.bufferOffset = s.off, .bufferRowLength = l.w, .bufferImageHeight = l.h,
                                         .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, lv, layer, 1},
                                         .imageExtent = {l.w < level_w(b, lv) ? l.w : level_w(b, lv), l.h < level_h(b, lv) ? l.h : level_h(b, lv), 1}};
@@ -1228,7 +1255,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
             VkSpan s = vk_transient((uint64_t)out_row * l.hb * l.d, 16);
             uint8_t *lin = expand ? malloc(sz) : s.ptr;
             const uint8_t *src = (const uint8_t *)(uintptr_t)t->addr + layer * layer_size + l.offset;
-            Unpack u = {src, lin, l.wb, l.hb, l.d, fi->bpb, l.block_height_log2, l.block_depth_log2, row, t->stride, linear};
+            Unpack u = {src, lin, l.wb, l.hb, l.d, fi->bpb, l.block_height_log2, l.block_depth_log2, row, t->stride, linear, 0, 0, 0, 0, false};
             if (!expand && !(b->tp > 0 && layer == 0) && unpack_threads()) {  // (done before the submission: above)
                 if (up_n == up_cap) up_q = realloc(up_q, sizeof *up_q * (up_cap = up_cap ? up_cap * 2 : 256));
                 up_q[up_n++] = u;
@@ -1719,7 +1746,7 @@ void vk_sampler_settings(double ratio) {
     static int off = -1;
     if (off < 0) off = ENV("LARECOMP_NO_LOD_BIAS") != NULL;
     float bias = off || !(ratio > 0 && ratio < 1) ? 0 : fmaxf(-2.0f, roundf((float)log2(ratio) * 2) / 2);
-    if (!off && g_settings.aniso16) bias = fmaxf(-2.0f, bias - 0.5f);
+    if (!off && g_settings.aniso16) bias = fmaxf(-2.0f, bias - 0.25f);
     if (bias == samp_bias && g_settings.aniso16 == samp_high) return;
     LOG("[vk] samplers: mip bias %.1f, texture filtering %s\n", bias, g_settings.aniso16 ? "high" : "game's");
     samp_bias = bias, samp_high = g_settings.aniso16;
