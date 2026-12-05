@@ -2241,7 +2241,7 @@ static void compile_program(void *arg) {
     atomic_fetch_add(&builds_done, 1);
     atomic_store(&p->state, p->vs && p->fs ? 1 : 2);
     build_end(bs);
-    slow_build(t0, "modules vs/fs", p->code[0], p->code[1]);
+    slow_build(t0, "modules vs/fs", p->code[0] ? p->code[0] : p->prep_vh, p->code[1] ? p->code[1] : p->prep_fh);
 }
 
 // The guest memory window that shader global memory, the vertex cache and the texture upload checks cover: the heap
@@ -6645,6 +6645,7 @@ bool renderer_prepare(const ShaderRec *r, const ShaderBlob *vsb, const ShaderBlo
     }
     // (a translation that fails later counts as prepared here: renderer_prepare_end logs those)
     if (atomic_load(&p->state) == 2) return false;
+    if (r->flags & SR_PROG_ONLY) return true;  // precompile SPIR-V & VkShaderModule only; skip guessed VkPipeline JIT
     PrepPipe *a = calloc(1, sizeof *a);
     a->pp = calloc(1, sizeof *a->pp);
     a->pp->k.prog = p;

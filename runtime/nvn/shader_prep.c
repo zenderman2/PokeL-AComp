@@ -513,6 +513,7 @@ static void idx_store(const char *path) {
 extern int fs_romfs_list(void (*cb)(const char *path, uint64_t off, uint64_t size, void *ud), void *ud);
 extern long long fs_romfs_pread(void *dst, uint64_t size, uint64_t off);
 static int idx_rom_read;
+static void (*idx_rom_prog)(int done, int total);
 static void idx_romfs_file(const char *path, uint64_t off, uint64_t size, void *ud) {
     (void)ud;
     size_t l = strlen(path);
@@ -524,6 +525,7 @@ static void idx_romfs_file(const char *path, uint64_t off, uint64_t size, void *
     if (!d) return;
     if (fs_romfs_pread(d, size, off) == (long long)size) {
         idx_rom_read++;
+        if (idx_rom_prog && (idx_rom_read & 31) == 0) idx_rom_prog(0, 100);
         uint32_t file = (uint32_t)idx_nfiles;
         bool any = false;
         off_reset();
@@ -611,7 +613,7 @@ static void rom_index_save(int first_file) {
 #endif
     if (!ok || rename(tmp, ROM_INDEX_FILE)) remove(tmp);
 }
-static void idx_romfs(void) {
+static void idx_romfs(void (*progress)(int done, int total)) {
     const char *e = getenv("LARECOMP_SHADER_ROMFS");
     if (e && !atoi(e)) return;
     rom_key = 0;
@@ -620,7 +622,9 @@ static void idx_romfs(void) {
     size_t before = idx_n;
     int first_file = idx_nfiles;
     double t0 = ms_now();
+    idx_rom_prog = progress;
     fs_romfs_list(idx_romfs_file, NULL);
+    idx_rom_prog = NULL;
     LOG("[shader] index: %zu shaders in %d of the game's %d files (%.0f ms, kept in " ROM_INDEX_FILE ")\n", idx_n - before,
         idx_rom_read, n, ms_now() - t0);
     rom_index_save(first_file);
@@ -761,6 +765,16 @@ static bool prep_pair_add(PrepPair **tab, size_t *cap, size_t *n, uint64_t vs, u
     return true;
 }
 
+static void prep_throttle(void (*progress)(int done, int total), int done, int total,
+                          const volatile int *cancel, int max_pending) {
+    while (!(cancel && *cancel) && renderer_prepare_pending() > max_pending) {
+        if (progress) progress(done - renderer_prepare_pending(), total + 1);
+        struct timespec ts = {0, 3000000};
+        nanosleep(&ts, NULL);
+    }
+    if (progress) progress(done - renderer_prepare_pending(), total + 1);
+}
+
 static bool prep_run_locked(const char *romfs, void (*progress)(int done, int total), const volatile int *cancel) {
     double t0 = ms_now();
     char *list = NULL;
@@ -780,13 +794,13 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
     if (!renderer_prepare_begin()) { free(list); LOG("[shader] preparation: no GPU device yet\n"); return false; }
     uint64_t seen_game;
     char *seen = shader_seen_read(&seen_game);  // (the player's own list: after the shipped one)
-    int total = 0;
-    for (char *p = list; p && *p; p++) total += *p == '\n';
-    for (char *p = seen; p && *p; p++) total += *p == '\n';
-    if (progress) progress(0, total + 1);
+    int base_total = 0;
+    for (char *p = list; p && *p; p++) base_total += *p == '\n';
+    for (char *p = seen; p && *p; p++) base_total += *p == '\n';
+    if (progress) progress(0, base_total + 1);
     if (!idx_n) {
         idx_dir(romfs, 0);
-        idx_romfs();
+        idx_romfs(progress);
         char main_nso[1100];  // (<game files>/exefs/main, next to romfs/)
         snprintf(main_nso, sizeof main_nso, "%s/../exefs/main", romfs);
         idx_nso(main_nso);
@@ -823,7 +837,7 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
         free(keep);
     }
     bool prep_rom_pairs = !custom_list && !(getenv("LARECOMP_SHADER_NO_PLA_ROM") && atoi(getenv("LARECOMP_SHADER_NO_PLA_ROM")));
-    if (prep_rom_pairs) total += (int)idx_pn;
+    int total = base_total + (prep_rom_pairs ? (int)idx_pn : 0);
     FILE **files = calloc((size_t)idx_nfiles + 1, sizeof *files);
     PrepPair *ptab = NULL;
     size_t pcap = 0, pn = 0;
@@ -846,10 +860,16 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
         } else failed++;
         free(dv);
         free(df);
-        if (progress && (++done & 7) == 0) progress(done - renderer_prepare_pending(), total + 1);
+        done++;
+        if ((done & 7) == 0) prep_throttle(progress, done, total, cancel, 128);
     }
-    if (prep_rom_pairs) {
-        // Precompile PLA RomFS move effects (.ptcl) first, then remaining (.bnsh/.bfsha/.arc/main) shaders.
+    if (prep_rom_pairs && !(cancel && *cancel)) {
+        int extra = 0;
+        for (size_t i = 0; i < idx_pcap; i++)
+            if (idx_ptab[i].vs && !prep_pair_seen(ptab, pcap, idx_ptab[i].vs, idx_ptab[i].fs)) extra++;
+        total = done + extra;
+        // Precompile PLA RomFS move effects (.ptcl) first, then remaining shaders (SPIR-V & shader modules only:
+        // avoids heavy guessed VkPipeline JIT compiles while eliminating move-effect shader compile hitches).
         for (int ptcl_pass = 1; ptcl_pass >= 0 && !(cancel && *cancel); ptcl_pass--) {
             for (size_t i = 0; i < idx_pcap && !(cancel && *cancel); i++) {
                 if (!idx_ptab[i].vs || (int)idx_ptab[i].ptcl != ptcl_pass) continue;
@@ -859,14 +879,7 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
                     .kind = 'G',
                     .vs = idx_ptab[i].vs,
                     .fs = idx_ptab[i].fs,
-                    .flags = 0,
-                    .ncolor = 1,
-                    .color = {0x25},
-                    .depth = 0x35,
-                    .samples = 1,
-                    .channel_mask = 0xF,
-                    .topo = 2,
-                    .poly_fill = 1,
+                    .flags = SR_PROG_ONLY,
                 };
                 const IdxEnt *ev = idx_find(r.vs), *ef = r.fs ? idx_find(r.fs) : NULL;
                 ShaderBlob bv = {0}, bf = {0};
@@ -876,16 +889,13 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
                 else failed++;
                 free(dv);
                 free(df);
-                if (progress && (++done & 7) == 0) progress(done - renderer_prepare_pending(), total + 1);
+                done++;
+                if ((done & 15) == 0) prep_throttle(progress, done, total, cancel, 128);
             }
         }
     }
     free(ptab);
-    while (!(cancel && *cancel) && renderer_prepare_pending()) {  // (the last builds)
-        if (progress) progress(done - renderer_prepare_pending(), total + 1);
-        struct timespec ts = {0, 5000000};
-        nanosleep(&ts, NULL);
-    }
+    prep_throttle(progress, done, total, cancel, 0);
     if (!(cancel && *cancel)) renderer_prepare_end();
     if (progress) progress(total + 1, total + 1);
     for (int i = 0; i < idx_nfiles; i++) if (files[i]) fclose(files[i]);
