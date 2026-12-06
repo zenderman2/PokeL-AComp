@@ -227,6 +227,7 @@ def pla_patches(build):
             0x7001e1f194: _pla_inv_dt_freg,
             0x7001e1f3a0: _pla_inv_dt_freg,
             0x7001e21dd8: _pla_inv_dt_freg,
+            0x700254a8f0: _pla_inv_dt_freg,
             0x70025543dc: _pla_inv_dt_freg,
         }
         for a in _PLA_FIXED_DT_SITES:

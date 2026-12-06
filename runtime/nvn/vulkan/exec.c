@@ -1678,9 +1678,9 @@ static void begin_pass(void) {
             extern bool rq_on(void);
             const char *e = getenv("LARECOMP_CHUNK_PASSES");
             chunk_env = e != NULL;
-            // Overlap CPU command translation and GPU execution across Jubilife/city passes (~12 passes/submit)
-            // without flooding the driver with per-list submits.
-            chunk = e ? atoi(e) : rq_on() ? 12 : 0;
+            // Overlap CPU command translation and GPU execution (~20 passes/submit) without excessive submit
+            // overhead on lighter field scenes.
+            chunk = e ? atoi(e) : rq_on() ? 20 : 0;
         }
         int c = chunk;
         if (c > 0 && !chunk_env && heap_whole_userptr()) {  // (decided at boot: asked here, not cached before it)
@@ -5707,9 +5707,29 @@ static void gfast_finish(VkCommandBuffer cb) {
 // Pages the GPU writes itself (a compute dispatch's copy-back, gfast_finish) are never cached: draws over them read the
 // heap in place as before, and so does everything when the OS gives no write tracking. LARECOMP_VK_VCACHE=0: off.
 #define VC_PAGE 4096ull
-#define VC_TAB 8192                   // entries (open addressing)
+#define VC_TAB 16384                  // entries (open addressing)
 #define VC_MAX_RANGE (64ull << 20)    // larger bound ranges: read in place
-#define VC_BUDGET (768ull << 20)      // device-local bytes kept; the least recently used go first
+static uint64_t vc_budget(void) {
+    static uint64_t b;
+    if (!b) {
+        const char *e = getenv("LARECOMP_VK_VCACHE_MB");
+        if (e && atoll(e) > 0) b = (uint64_t)atoll(e) << 20;
+        else {
+            VkPhysicalDeviceMemoryProperties mp;
+            vkGetPhysicalDeviceMemoryProperties(g_vk.phys, &mp);
+            uint64_t vram = 0;
+            for (uint32_t i = 0; i < mp.memoryHeapCount; i++)
+                if (mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) vram += mp.memoryHeaps[i].size;
+            uint64_t scaled = vram / 3;
+            if (scaled < (768ull << 20)) scaled = 768ull << 20;
+            if (scaled > (2048ull << 20)) scaled = 2048ull << 20;
+            b = scaled;
+            LOG("[vk] vertex cache budget: %llu MB (device VRAM %llu MB)\n",
+                (unsigned long long)(b >> 20), (unsigned long long)(vram >> 20));
+        }
+    }
+    return b;
+}
 typedef struct { uint64_t lo, hi, used_seq; uint32_t gen, epoch, gpu_until; VkBuffer buf; VmaAllocation mem; bool gpu; } VcEnt;
 static VcEnt vc_tab[VC_TAB];
 static uint32_t vc_pend[VC_TAB];  // entries the pending submission draws from (vc_flush brings them up to date)
@@ -5881,7 +5901,7 @@ static bool vcache_lookup(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceS
             if (old_slot == ~0u || !vc_drop(&vc_tab[old_slot])) return false;
             free_slot = old_slot;
         }
-        while (vc_bytes + (hi - lo) > VC_BUDGET) {  // over budget: the least recently used entry goes
+        while (vc_bytes + (hi - lo) > vc_budget()) {  // over budget: the least recently used entry goes
             int lru = -1;
             for (int i = 0; i < VC_TAB; i++)
                 if (vc_tab[i].buf && vc_tab[i].used_seq < pend && (lru < 0 || vc_tab[i].used_seq < vc_tab[lru].used_seq)) lru = i;
@@ -7126,6 +7146,11 @@ static bool scene_quad(const CmdRec *r) {
     return r->x[2] > 3 && st.ds[0] && st.rt.depth && compare_fn(st.ds[2]) != VK_COMPARE_OP_ALWAYS;
 }
 static bool blended(void) {
+    // Primary color target (slot 0) blended over what is already in the buffer (move/screen effects often bind
+    // auxiliary mask targets in slots 1..7 with blend off while blending slot 0).
+    if (st.rt.ncolor > 0 && st.rt.color[0] && ((st.color_state[0] & 1) != 0) &&
+        !rt_kind(st.rt.color[0]->format) && blend_factor(st.blend[0][2]) != VK_BLEND_FACTOR_ZERO)
+        return true;
     int n = 0;
     for (int i = 0; i < st.rt.ncolor; i++) {
         if (!st.rt.color[i]) continue;
@@ -10298,7 +10323,7 @@ static void execute_one(uint64_t handle, bool submit) {
     static int sync_submit = -1;
     if (sync_submit < 0) sync_submit = ENV("LARECOMP_SYNC_SUBMIT") ? 1 : 0;
     static long batch_draws = -1;
-    if (batch_draws < 0) batch_draws = ENV("LARECOMP_VK_BATCH_DRAWS") ? atol(ENV("LARECOMP_VK_BATCH_DRAWS")) : 500;
+    if (batch_draws < 0) batch_draws = ENV("LARECOMP_VK_BATCH_DRAWS") ? atol(ENV("LARECOMP_VK_BATCH_DRAWS")) : 800;
     if (sync_submit) renderer_flush();
     else if (submit || list_fenced || cum_draws - submit_draws >= (uint64_t)batch_draws) renderer_submit();
     else if (xm_back_n) { vk_end_pass(); xm_copy_back(vk_cmd()); }  // (as a submission's end does: a later list may read it)

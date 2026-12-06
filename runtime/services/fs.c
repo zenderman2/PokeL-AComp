@@ -828,11 +828,11 @@ static void *mem_find(const void *buf, size_t blen, const void *pat, size_t plen
 
 static void pla_draw_distance_values(const char **poke_rad, const char **npc_rad, const char **tree_vis) {
     *poke_rad = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "150" :
-                (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "48" : "40";
+                (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "60" : "40";
     *npc_rad  = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "150" :
-                (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "48" : "55";
+                (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "65" : "55";
     *tree_vis = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "800" :
-                (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "280" : "200";
+                (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "300" : "200";
 }
 
 static void pla_patch_field_cfg_range(uint8_t *dst, uint64_t size, uint64_t off, uint64_t f_start, uint64_t f_size) {
