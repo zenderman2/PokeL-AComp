@@ -56,7 +56,7 @@
 typedef void (*PktFn)(const void *args);
 typedef struct { PktFn fn; uint32_t size; uint32_t pad; } PktHdr;  // fn NULL: skip to the ring's start
 #define PKT_ALIGN 16
-#define PUBLISH_EVERY (4u << 10)  // bytes queued before T publishes them (and at every submission / present / wait)
+#define PUBLISH_EVERY (32u << 10)  // bytes queued before T publishes them (and at every submission / present / wait)
 
 static uint8_t *ring;
 static uint64_t ring_cap;  // (a power of two)

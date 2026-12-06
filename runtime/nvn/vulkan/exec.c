@@ -982,6 +982,8 @@ static pthread_cond_t jobs_cond = PTHREAD_COND_INITIALIZER;
 static _Atomic uint64_t worker_t0[MAX_WORKERS + 1], translator_t0;  // (+1: the urgent builds, run_queued_now)
 static _Atomic int nworkers;
 static _Atomic uint64_t builds_done;  // (shaders / pipelines built, all session: renderer_shader_builds)
+static _Atomic int prep_pending;
+static int live_busy;  // (jobs_lock held) live gameplay workers active when prep_pending == 0
 // Shader work for runtime/hle/framepace.c (seconds spent building shaders don't count against 60 fps): the builds
 // done so far, top bit set while one is being built
 uint64_t renderer_shader_builds(void) {
@@ -993,6 +995,7 @@ uint64_t renderer_shader_builds(void) {
 
 static __thread int t_worker = -1;   // (this thread's worker slot; -1: not a worker. vk_compile_abandon)
 static __thread bool t_prep_job;     // (a shader preparation job: counted in prep_pending)
+static __thread bool t_live_job;     // (a throttled live-gameplay job counted in live_busy)
 static __thread _Atomic int *t_build_state;  // (the Pipe being built: its state)
 static __thread int t_build_slot;
 static void *worker(void *a) {
@@ -1000,14 +1003,37 @@ static void *worker(void *a) {
     t_worker = me;
     for (;;) {
         pthread_mutex_lock(&jobs_lock);
-        while (!jobs_head) pthread_cond_wait(&jobs_cond, &jobs_lock);
+        int n = atomic_load(&nworkers);
+        int cap = 0;
+        bool is_live = false;
+        for (;;) {
+            if (jobs_head) {
+                if (jobs_head->state && atomic_load(&prep_pending) == 0) {
+                    cap = n >= 8 ? 4 : n >= 6 ? 3 : 2;
+                    if (cap > n) cap = n;
+                    if (live_busy < cap) { is_live = true; break; }
+                } else {
+                    break;
+                }
+            }
+            pthread_cond_wait(&jobs_cond, &jobs_lock);
+        }
         Job *j = jobs_head;
         jobs_head = j->next;
         if (!jobs_head) jobs_tail = NULL;
+        if (is_live) live_busy++;
         pthread_mutex_unlock(&jobs_lock);
+        t_live_job = is_live;
         atomic_store(&worker_t0[me], SDL_GetTicksNS());
         j->fn(j->arg);
         atomic_store(&worker_t0[me], 0);
+        if (t_live_job) {
+            t_live_job = false;
+            pthread_mutex_lock(&jobs_lock);
+            live_busy--;
+            pthread_cond_broadcast(&jobs_cond);
+            pthread_mutex_unlock(&jobs_lock);
+        }
         free(j);
     }
     return NULL;
@@ -2378,7 +2404,6 @@ static pthread_mutex_t prep_lock = PTHREAD_MUTEX_INITIALIZER;
 typedef struct { uint64_t key; void *obj; } PrepEnt;
 static PrepEnt *prep_progs, *prep_pipes, *prep_cs;  // program / pipeline / compute content key -> Prog / Pipe / CsProg
 static size_t prep_progs_cap, prep_pipes_cap, prep_cs_cap, prep_progs_n, prep_pipes_n, prep_cs_n;
-static _Atomic int prep_pending;
 
 static void *prep_get(PrepEnt *t, size_t cap, uint64_t key) {
     if (!cap) return NULL;
@@ -3026,6 +3051,13 @@ bool vk_compile_abandon(void) {
     atomic_fetch_add(&builds_done, 1);
     atomic_store(t_build_state, 2);
     if (t_prep_job) prep_pending--;
+    if (t_live_job) {
+        t_live_job = false;
+        pthread_mutex_lock(&jobs_lock);
+        live_busy--;
+        pthread_cond_broadcast(&jobs_cond);
+        pthread_mutex_unlock(&jobs_lock);
+    }
     atomic_store(&worker_t0[t_worker], 0);
     pthread_t t;
     if (t_worker < MAX_WORKERS) pthread_create(&t, NULL, worker, (void *)(intptr_t)t_worker);  // (an urgent build's: none)
@@ -6360,7 +6392,7 @@ static VkDescriptorSet stage_set(Prog *p, VkDescriptorSetLayout layout, uint32_t
 }
 
 // ================================================================== compute
-typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3]; uint64_t code; } CsProg;
+typedef struct { Prog p; ShaderInfo *si; VkPipeline pipe; uint32_t local[3]; uint64_t code, cmax; } CsProg;
 
 // Compute programs run in 32-lane subgroups, as Maxwell's warps do. The game's compute shaders use ballot / shuffle / vote on a 32-lane warp (Pokémon Z-A's GPU culling
 // counts the visible instances of a batch with ballot + a leader's atomicAdd); AMD drivers run compute in 64-lane waves by default (RADV), where those counts are wrong:
@@ -6480,6 +6512,13 @@ static void cs_tab_put(int at, uint64_t addr, uint64_t fp, CsProg *cp) {
     if (at >= 0) g_cs_tab[at] = (struct CsEnt){addr, fp, cp};
 }
 
+static void translate_and_build_compute(void *arg) {
+    CsProg *cp = arg;
+    if (!translate_compute(cp, (const uint8_t *)(uintptr_t)cp->code, cp->cmax, cp->code)) return;
+    save_glsl(cp->si->msl, cp->code, "cs");
+    run_job(build_compute, cp, &cp->p.state);
+}
+
 static CsProg *compute_program(NvnProgram *np) {
     NvnShaderStage *ss = &np->stages[5];
     if (!ss->code_addr) return NULL;
@@ -6511,14 +6550,12 @@ static CsProg *compute_program(NvnProgram *np) {
     shader_first_visit("compute", ch, 0, cs_content_key(ch, local));
     cp = calloc(1, sizeof *cp);
     shader_fp_check(&cp->p.fp[0], ss, "cs");  // (takes the fingerprint)
-    cp->code = ss->code_addr;  // (for the build logs)
+    cp->code = ss->code_addr;  // (for the build logs and async translation)
+    cp->cmax = ss->const_offset ? ss->const_offset : 0x10000;
     note_code(ss, fp, "cs");
     cs_tab_put(at, ss->code_addr, fp, cp);
     memcpy(cp->local, local, sizeof local);
-    if (!translate_compute(cp, (const uint8_t *)(uintptr_t)ss->code_addr, ss->const_offset ? ss->const_offset : 0x10000, ss->code_addr))
-        return cp;
-    save_glsl(cp->si->msl, ss->code_addr, "cs");
-    run_job(build_compute, cp, &cp->p.state);
+    run_translate(translate_and_build_compute, cp, &cp->p.state);
     return cp;
 }
 
@@ -7123,13 +7160,13 @@ static bool wait_scene(_Atomic int *state) {
     if (atomic_load(state) == 0) queued_job(state, false, NULL);  // (its build next: skipped for a frame or two, not until
                                                              // the whole queue is done; 2: failed, nothing queued)
     static double budget_ms = -1;
-    if (budget_ms < 0) budget_ms = ENV("LARECOMP_VK_SCENE_WAIT_MS") ? atof(ENV("LARECOMP_VK_SCENE_WAIT_MS")) : 2;
+    if (budget_ms < 0) budget_ms = ENV("LARECOMP_VK_SCENE_WAIT_MS") ? atof(ENV("LARECOMP_VK_SCENE_WAIT_MS")) : 0.35;
     static uint64_t frame = ~0ull, spent_ns;
     uint64_t f = renderer_present_count();
     if (f != frame) frame = f, spent_ns = 0;
     uint64_t left = (uint64_t)(budget_ms * 1e6) > spent_ns ? (uint64_t)(budget_ms * 1e6) - spent_ns : 0;
     if (left > 2500000ull) left = 2500000ull;
-    if (!left) return false;
+    if (left < 50000ull) return false;
     uint64_t t0 = SDL_GetTicksNS(), now = t0;
     while (atomic_load(state) == 0 && (now = SDL_GetTicksNS()) - t0 < left) SDL_DelayPrecise(50000);
     spent_ns += now - t0;
@@ -7164,7 +7201,8 @@ static bool wait_built(_Atomic int *state, const CmdRec *r, bool indexed, bool p
     if (atomic_load(state) == 1) return true;
     static int wait_all = -1;  // LARECOMP_VK_WAIT_ALL_SMALL=1: every draw of up to 6 vertices waits, as before
     if (wait_all < 0) wait_all = ENV("LARECOMP_VK_WAIT_ALL_SMALL") != NULL;
-    if (r->x[2] > 6 || (!wait_all && (blended() || scene_quad(r)))) return wait_scene(state);
+    bool present_pass = st.rt.ncolor && st.rt.color[0] && renderer_texture_presented(st.rt.color[0]);
+    if (r->x[2] > 6 || (!wait_all && (blended() || scene_quad(r) || !present_pass))) return wait_scene(state);
     static _Atomic int *gave_up[64];
     static int ngave_up;
     for (int i = 0; i < ngave_up; i++) if (gave_up[i] == state) return false;

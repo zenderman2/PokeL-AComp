@@ -149,10 +149,15 @@ static uint64_t pla_frame_dt_ns(uint32_t slot, uint64_t default_ns) {
             // Ignore long loading / shader-compile stalls (> 100 ms) so the player doesn't jump ahead
             cur_dt_ns = target_ns;
         } else {
-            // Clamp to the active mode's target frame time floor and 20 FPS ceiling (50 ms)
-            if (real_ns < target_ns) real_ns = target_ns;
-            if (real_ns > 50000000ull) real_ns = 50000000ull;  // floor at 20 FPS (50 ms) max step
-            cur_dt_ns = cur_dt_ns ? (cur_dt_ns * 3 + real_ns) / 4 : real_ns;
+            // Clamp to the active mode's target frame time floor and 20 FPS ceiling (50 ms) max step;
+            // in 30 FPS mode, absorb minor sleep/present jitter within 1.7 ms of 33.33 ms so 30 FPS stays rock-steady
+            if (!fps60 && real_ns <= 35000000ull) {
+                cur_dt_ns = target_ns;
+            } else {
+                if (real_ns < target_ns) real_ns = target_ns;
+                if (real_ns > 50000000ull) real_ns = 50000000ull;  // floor at 20 FPS (50 ms) max step
+                cur_dt_ns = cur_dt_ns ? (cur_dt_ns * 3 + real_ns) / 4 : real_ns;
+            }
         }
         __atomic_store_n(&g_pla_cur_dt_ns, cur_dt_ns, __ATOMIC_RELAXED);
     }
@@ -352,3 +357,65 @@ uint32_t rt_pla_inv_dt30_bits(void) {
 }
 
 
+
+float rt_pla_dt30_scale(void) {
+    float s = rt_pla_dt_sec() * 30.0f;
+    if (s < 0.1f) s = 0.1f;
+    if (s > 3.0f) s = 3.0f;
+    return s;
+}
+
+uint32_t rt_pla_30hz_step_for(uint64_t key, uint32_t val, int dir) {
+    enum { N = 512 };
+    typedef struct {
+        uint64_t key;
+        uint32_t last_val;
+        float acc;
+    } StepEntry;
+    static StepEntry tbl[N];
+    static volatile int lock = 0;
+
+    float inc = rt_pla_dt30_scale();
+    uint32_t h = (uint32_t)((key * 0x9e3779b97f4a7c15ull) >> 55);
+    uint32_t step = 0;
+
+    while (__atomic_exchange_n(&lock, 1, __ATOMIC_ACQUIRE)) {}
+    int slot = -1;
+    for (uint32_t i = 0; i < N; i++) {
+        uint32_t j = (h + i) & (N - 1);
+        if (tbl[j].key == key) {
+            slot = (int)j;
+            break;
+        }
+        if (tbl[j].key == 0 && slot < 0) slot = (int)j;
+    }
+    if (slot < 0) slot = (int)h;
+
+    StepEntry *e = &tbl[slot];
+    bool fresh = (e->key != key) ||
+                 (dir == 0 ? (val > e->last_val) : (val < e->last_val));
+    if (fresh) {
+        e->key = key;
+        e->acc = 0.0f;
+    }
+    e->acc += inc;
+    if (e->acc >= 1.0f) {
+        step = (uint32_t)e->acc;
+        e->acc -= (float)step;
+    }
+    if (dir == 0) {
+        if (step > val) step = val;
+        uint32_t next = val - step;
+        if (next == 0) {
+            e->key = 0;
+            e->last_val = 0;
+            e->acc = 0.0f;
+        } else {
+            e->last_val = next;
+        }
+    } else {
+        e->last_val = val + step;
+    }
+    __atomic_store_n(&lock, 0, __ATOMIC_RELEASE);
+    return step;
+}

@@ -951,14 +951,18 @@ NVN(nvnWindowGetNumActiveTextures) { RET(WIN->active); }
 NVN(nvnWindowSetNumActiveTextures) { WIN->active = (int)A(1); }
 extern bool rt_pla_is_60fps(void);
 NVN(nvnWindowGetPresentInterval) {
-    if (rt_pla_is_60fps() && WIN->interval > 1) WIN->interval = 1;
+    extern int g_game_is_la;
+    if (rt_pla_is_60fps() && WIN->interval > 1) { RET(1); }
+    if (!g_game_is_la && !rt_pla_is_60fps() && WIN->interval == 1) WIN->interval = 2;
     RET(WIN->interval);
 }
 NVN(nvnWindowSetPresentInterval) {  // (the game's 60 / 30 fps mode: 1 / 2; LARECOMP_LOG_INTERVAL=1 logs each change)
     static int log = -1;
     if (log < 0) log = getenv("LARECOMP_LOG_INTERVAL") != NULL;
+    extern int g_game_is_la;
     int want = (int)A(1);
     if (rt_pla_is_60fps() && want > 1) want = 1;
+    else if (!g_game_is_la && !rt_pla_is_60fps() && want == 1) want = 2;
     if (log && WIN->interval != want) LOG("[nvn] present interval %d -> %d (req %d)\n", WIN->interval, want, (int)A(1));
     WIN->interval = want;
 }
@@ -996,6 +1000,7 @@ static void present_pace(int interval) {
     // overrides; with the setting's fps60 here too, LARECOMP_FPS=30 over a 60 fps ini paced 60 on a 30 fps clock: 2x)
     extern int g_game_is_la;
     if ((g_game_is_la ? g_settings.fps60 || rt_pla_is_60fps() : rt_pla_is_60fps()) && interval > 1) interval = 1;
+    else if (!g_game_is_la && !rt_pla_is_60fps() && (interval == 1 || (forced < 0 && interval <= 0))) interval = 2;
     static int logged = -12345;
     if (interval != logged) { logged = interval; LOG("[nvn] present interval %d\n", interval); }
     extern int g_out_present_interval;  // (output_scale.c: dynamic resolution's frame budget)

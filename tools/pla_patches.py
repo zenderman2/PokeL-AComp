@@ -206,6 +206,54 @@ _PLA_FIXED_DT_SITES = (
 )
 
 
+def _pla_throwable_q2_dt_scale(gen, a):
+    """Scale ThrowableObj sub-step time_scale (q2 lane 0 from [sp]) by dt*30 for proper arc/drag/range."""
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x3dc003e2, hex(w)  # ldr q2, [sp]
+    return ('{ extern float rt_pla_dt30_scale(void); '
+            'uint64_t lo_ = LD64(c->sp), hi_ = LD64(c->sp + 8); '
+            'float s_; uint32_t sb_; memcpy(&s_, &lo_, 4); '
+            's_ *= rt_pla_dt30_scale(); memcpy(&sb_, &s_, 4); '
+            'lo_ = (lo_ & ~0xffffffffull) | sb_; '
+            'c->v[2] = ((__uint128_t)hi_ << 64) | lo_; }'
+            f'  /* {a:#x}: ThrowableObj time_scale q2[0] *= dt*30 */')
+
+
+def _pla_wobble_s_dt_scale(gen, a):
+    """Scale pre-divided (/30.0f) Pokeball catch wobble/state step scalar load by dt*30."""
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w in (0xbd443a63, 0xbd43ba60), hex(w)  # ldr s3, [x19, #0x438] / ldr s0, [x19, #0x3b8]
+    rd = w & 0x1f
+    rn = (w >> 5) & 0x1f
+    imm = ((w >> 10) & 0xfff) * 4
+    return ('{ extern float rt_pla_dt30_scale(void); '
+            f'uint32_t raw_ = LD32(c->x[{rn}] + 0x{imm:x}); '
+            'float v_; memcpy(&v_, &raw_, 4); v_ *= rt_pla_dt30_scale(); '
+            f'c->v[{rd}] = 0; memcpy(&c->v[{rd}], &v_, 4); }}'
+            f'  /* {a:#x}: Pokeball catch wobble pre-divided step *= dt*30 */')
+
+
+def _pla_subs_w8_1_30hz(gen, a):
+    """Pace integer countdown (subs w8, w8, #1) to 30Hz via per-object delta-time accumulator."""
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x71000508, hex(w)  # subs w8, w8, #1
+    key_expr = 'c->x[19] ^ 0x450ull' if a == 0x70018e0604 else 'c->x[0]'
+    return ('{ extern uint32_t rt_pla_30hz_step_for(uint64_t, uint32_t, int); '
+            f'uint32_t step_ = rt_pla_30hz_step_for({key_expr}, (uint32_t)c->x[8], 0); '
+            'c->x[8] = subs32(c, (uint32_t)c->x[8], step_); }'
+            f'  /* {a:#x}: integer countdown subs w8,#1 paced to 30Hz */')
+
+
+def _pla_add_w8_1_30hz(gen, a):
+    """Pace Throwable item (Scatter Bang / Smoke Bomb / Pokeshi Doll) frame counter to 30Hz."""
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x11000508, hex(w)  # add w8, w8, #1
+    return ('{ extern uint32_t rt_pla_30hz_step_for(uint64_t, uint32_t, int); '
+            'uint32_t step_ = rt_pla_30hz_step_for(c->x[19] ^ 0x274ull, (uint32_t)c->x[8], 1); '
+            'c->x[8] = (uint32_t)((uint32_t)c->x[8] + step_); }'
+            f'  /* {a:#x}: throwable state counter add w8,#1 paced to 30Hz */')
+
+
 def pla_patches(build):
     if build.lower() == 'aee8f150dda1b5a8':
         p = {
@@ -220,6 +268,13 @@ def pla_patches(build):
             0x7001051868: _pla_bt_tick_step,
             0x70009dc3e4: _pla_bt_seq_step,
             0x70024853ac: _pla_msg_typewriter_pace,
+            0x7001a71bd8: _pla_throwable_q2_dt_scale,
+            0x70018e0238: _pla_wobble_s_dt_scale,
+            0x70018e04f4: _pla_wobble_s_dt_scale,
+            0x7001cb9b80: _pla_subs_w8_1_30hz,
+            0x7001cb9bbc: _pla_subs_w8_1_30hz,
+            0x70018e0604: _pla_subs_w8_1_30hz,
+            0x7001a6993c: _pla_add_w8_1_30hz,
             0x7000af0c94: _pla_inv_dt_reg,
             0x7001982960: _pla_inv_dt_reg,
             0x7001a71a6c: _pla_inv_dt_freg,
