@@ -618,26 +618,79 @@ static void apply_gain(SDL_AudioStream *st) {
     if (st && SDL_GetAudioStreamGain(st) != g) SDL_SetAudioStreamGain(st, g);
 }
 
-// audout above 100%: Pokémon Legends: Arceus's whole mix comes out ~20-30 dB below a normal game's (its music decodes
-// peaking at exactly -30 dBFS and the game's Wwise mix doesn't bring it up here - issue #17, still looked into), so the
-// menu's volume goes to 800%. Turned up that far the loud moments would clip: the gain is applied here with a peak
-// limiter instead of by SDL - instant attack, ~150 ms release, ceiling 0.9 - so the quiet parts come up and the peaks
-// are held under full scale. Up to 100% nothing changes (SDL's gain, as before).
-typedef struct { float env; } Limiter;
-static void gain_limit_s16(Limiter *lm, const int16_t *in, int16_t *out, uint64_t frames, uint32_t ch, uint32_t rate, float g) {
-    const float ceiling = 0.9f, rel = expf(-1.0f / (0.15f * (float)(rate ? rate : 48000)));
+// audout normalized output: Pokémon Legends: Arceus's Wwise PCM16 mix comes out ~20-30 dB below normal games, so
+// audout applies a 3x (+9.5 dB) base makeup gain for PLA (making menu 100% = full comfortable loudness) directly in
+// 32-bit float rather than re-quantizing through S16. To eliminate S16 LSB quantization/dither hiss during quiet
+// scenes when amplified, a smooth noise gate (-84..-75 dBFS raw) attenuates near-zero noise floors cleanly while
+// passing all real audio unmodified; peaks above ceiling hit a smooth-attack (0.8 ms) / 150 ms release limiter
+// plus gentle soft-saturation into SDL_AUDIO_F32.
+static float audout_gain(void) {
+    return total_gain() * (!g_game_is_la ? 3.0f : 1.0f);
+}
+
+typedef struct {
+    float env;
+    float gate_env;
+    float gate;
+    int fade_in;
+} Limiter;
+
+static void gain_limit_f32(Limiter *lm, const int16_t *in, float *out, uint64_t frames, uint32_t ch, uint32_t rate, float g) {
+    if (!in || g <= 0.0f) {
+        memset(out, 0, (size_t)frames * ch * sizeof(float));
+        lm->env = 0.0f;
+        lm->gate_env = 0.0f;
+        lm->gate = 0.0f;
+        lm->fade_in = 0;
+        return;
+    }
+    const float sr = (float)(rate ? rate : 48000);
+    const float ceiling = 0.90f;
+    const float lim_atk = expf(-1.0f / (0.0008f * sr));
+    const float lim_rel = expf(-1.0f / (0.15f * sr));
+    const float g_env_rel = expf(-1.0f / (0.080f * sr));
+    const float gate_atk = expf(-1.0f / (0.001f * sr));
+    const float gate_rel = expf(-1.0f / (0.060f * sr));
+    const float gate_lo = 0.00006f;  // ~2 LSB S16 (-84.4 dBFS raw)
+    const float gate_hi = 0.00018f;  // ~6 LSB S16 (-74.9 dBFS raw)
+    const int fade_len = 64;
     for (uint64_t i = 0; i < frames; i++) {
-        float peak = 0, s[8];
+        float raw_peak = 0.0f, raw[8];
         for (uint32_t c = 0; c < ch && c < 8; c++) {
-            s[c] = in[i * ch + c] * (g / 32768.0f);
+            float x = (float)in[i * ch + c] * (1.0f / 32768.0f);
+            raw[c] = x;
+            float a = fabsf(x);
+            if (a > raw_peak) raw_peak = a;
+        }
+        lm->gate_env = raw_peak > lm->gate_env ? raw_peak : lm->gate_env * g_env_rel + raw_peak * (1.0f - g_env_rel);
+        float t = (lm->gate_env - gate_lo) / (gate_hi - gate_lo);
+        if (t < 0.0f) t = 0.0f;
+        else if (t > 1.0f) t = 1.0f;
+        float gt = t * t * (3.0f - 2.0f * t);
+        float gc = gt > lm->gate ? gate_atk : gate_rel;
+        lm->gate = lm->gate * gc + gt * (1.0f - gc);
+
+        float peak = 0.0f, s[8];
+        float gain_now = g * lm->gate;
+        for (uint32_t c = 0; c < ch && c < 8; c++) {
+            s[c] = raw[c] * gain_now;
             float a = fabsf(s[c]);
             if (a > peak) peak = a;
         }
-        lm->env = peak > lm->env ? peak : lm->env * rel + peak * (1 - rel);
+        float lc = peak > lm->env ? lim_atk : lim_rel;
+        lm->env = lm->env * lc + peak * (1.0f - lc);
         float k = lm->env > ceiling ? ceiling / lm->env : 1.0f;
+
+        float fade = 1.0f;
+        if (lm->fade_in > 0) {
+            fade = (float)(fade_len - lm->fade_in + 1) / (float)fade_len;
+            lm->fade_in--;
+        }
         for (uint32_t c = 0; c < ch && c < 8; c++) {
-            float v = s[c] * k * 32767.0f;
-            out[i * ch + c] = (int16_t)(v > 32767.0f ? 32767.0f : v < -32768.0f ? -32768.0f : v);
+            float v = s[c] * k * fade;
+            if (v > 0.94f) v = 0.94f + 0.06f * tanhf((v - 0.94f) / 0.06f);
+            else if (v < -0.94f) v = -0.94f + 0.06f * tanhf((v + 0.94f) / 0.06f);
+            out[i * ch + c] = v;
         }
     }
 }
@@ -1144,28 +1197,27 @@ RT_ON_RESET(audio_reset) {
 static void *audout_thread(void *arg) {
     AudioOut *a = arg;
     uint32_t ch = a->channels ? a->channels : 2;
+    const int stream_frame_bytes = (int)(ch * sizeof(float));  // stream src_spec is SDL_AUDIO_F32
     int target = 0;
     if (a->stream) {
         SDL_AudioSpec dev;
         int dev_frames = 0;
         if (!SDL_GetAudioDeviceFormat(SDL_GetAudioStreamDevice(a->stream), &dev, &dev_frames) || dev_frames <= 0)
             dev_frames = 1024;
-        target = 2 * dev_frames * 2 * (int)ch;  // bytes of s16 at the source rate (close enough at 48 kHz)
+        target = 2 * dev_frames * stream_frame_bytes;
         // Pokémon Legends: Arceus mixes all of its sound itself (Wwise, on its own thread) and hands audout the result.
-        // Two device periods are ~20 ms on most systems: whenever that thread came late by more than that (a busy CPU,
-        // a shader build, the Steam Deck's four cores) the device read an empty queue and played a gap - clicks and
-        // crackle, the "hiss" of issue #17. A floor in milliseconds gives the mixer slack; the latency it adds is
-        // below what a player notices. LARECOMP_AUDOUT_QUEUE_MS=<ms> (0: two device periods, as before).
+        // Raise default queue slack from 64 ms to 96 ms so busy CPU moments (shader builds, world loads) don't run
+        // the audio device dry and introduce clicks/crackle. LARECOMP_AUDOUT_QUEUE_MS=<ms> overrides.
         const char *qe = getenv("LARECOMP_AUDOUT_QUEUE_MS");
-        int floor_ms = qe ? atoi(qe) : 64;
-        int floor_bytes = floor_ms > 0 ? (int)((int64_t)floor_ms * (a->rate ? a->rate : 48000) / 1000) * 2 * (int)ch : 0;
+        int floor_ms = qe ? atoi(qe) : 96;
+        int floor_bytes = floor_ms > 0 ? (int)((int64_t)floor_ms * (a->rate ? a->rate : 48000) / 1000) * stream_frame_bytes : 0;
         if (floor_bytes > target) target = floor_bytes;
         LOG("[audout] queue: %d ms ahead of the device (period %d frames)\n",
-            target / (2 * (int)ch) * 1000 / (int)(a->rate ? a->rate : 48000), dev_frames);
+            target / stream_frame_bytes * 1000 / (int)(a->rate ? a->rate : 48000), dev_frames);
     }
     uint64_t starved = 0, starved_total = 0, starve_window = 0;  // (the device found the queue empty: an audible gap)
     Limiter lim = {0};
-    int16_t *boost = NULL;  // (the buffer with the gain above 100% applied: gain_limit_s16)
+    float *boost = NULL;  // clean float32 output buffer (noise-gated & peak-limited in gain_limit_f32)
     uint64_t boost_cap = 0;
     while (!a->quit) {
         a->loops++;
@@ -1175,20 +1227,13 @@ static void *audout_thread(void *arg) {
         pthread_mutex_unlock(&a->lock);
         if (!size) { struct timespec ts = {0, 1000000}; nanosleep(&ts, NULL); continue; }
         uint64_t frames = size / (2 * ch);
+        if (a->wav && data) { fwrite((const void *)(uintptr_t)data, 1, size, a->wav); a->wav_bytes += (uint32_t)size; }
         if (a->stream) {
-            float g = total_gain();
-            if (g > 1.0f) {  // (louder than the game's own level: our limiter, SDL at unity)
-                if (SDL_GetAudioStreamGain(a->stream) != 1.0f) SDL_SetAudioStreamGain(a->stream, 1.0f);
-                if (data && size > boost_cap) { free(boost); boost = malloc(size); boost_cap = boost ? size : 0; }
-                if (data && boost) {
-                    gain_limit_s16(&lim, (const int16_t *)(uintptr_t)data, boost, frames, ch, a->rate, g);
-                    data = (uint64_t)(uintptr_t)boost;
-                }
-            } else {
-                apply_gain(a->stream);
-                lim.env = 0;
+            if (SDL_GetAudioStreamGain(a->stream) != 1.0f) SDL_SetAudioStreamGain(a->stream, 1.0f);
+            if (a->played && SDL_GetAudioStreamQueued(a->stream) <= 0) {
+                starved++, starved_total++;
+                lim.fade_in = 64;  // smooth 1.3 ms ramp-in after an underrun gap so recovery never clicks
             }
-            if (a->played && SDL_GetAudioStreamQueued(a->stream) <= 0) starved++, starved_total++;
             uint64_t t_ns = SDL_GetTicksNS();
             if (!starve_window) starve_window = t_ns;
             if (t_ns - starve_window >= 10000000000ull) {  // (one line per 10 s with gaps: none while the sound is clean)
@@ -1196,7 +1241,15 @@ static void *audout_thread(void *arg) {
                                  (unsigned long long)starved, (unsigned long long)starved_total);
                 starved = 0, starve_window = t_ns;
             }
-            if (data) SDL_PutAudioStreamData(a->stream, (const void *)(uintptr_t)data, (int)size);
+            uint64_t out_bytes = frames * (uint64_t)stream_frame_bytes;
+            if (out_bytes > boost_cap) {
+                float *nb = realloc(boost, (size_t)out_bytes);
+                if (nb) { boost = nb; boost_cap = out_bytes; }
+            }
+            if (boost && out_bytes) {
+                gain_limit_f32(&lim, (const int16_t *)(uintptr_t)data, boost, frames, ch, a->rate, audout_gain());
+                SDL_PutAudioStreamData(a->stream, boost, (int)out_bytes);
+            }
             // a device that stops pulling (seen with PulseAudio) must not hold the buffer forever: the game's audio
             // thread waits for the release and everything else waits for it. Past a few buffers' time, let go.
             uint64_t limit = SDL_GetTicksNS() + 4 * frames * 1000000000ull / (a->rate ? a->rate : 48000) + 100000000ull;
@@ -1215,7 +1268,6 @@ static void *audout_thread(void *arg) {
             struct timespec ts = {(time_t)(ns / 1000000000ull), (long)(ns % 1000000000ull)};
             nanosleep(&ts, NULL);
         }
-        if (a->wav && data) { fwrite((const void *)(uintptr_t)data, 1, size, a->wav); a->wav_bytes += (uint32_t)size; }
         pthread_mutex_lock(&a->lock);
         if (a->queued && a->tags[0] == tag) {
             if (a->released_n < 64) a->released[a->released_n++] = a->tags[0];
@@ -1351,12 +1403,9 @@ SERVICE("audout:u", audout_u) {
         a->event = kernel_create_event_pair(&a->ev_w, &a->ev_r);
         if (getenv("LARECOMP_AUDOUT_WAV")) a->wav = fopen(getenv("LARECOMP_AUDOUT_WAV"), "wb");
         if (!(getenv("LARECOMP_NO_AUDIO") && strcmp(getenv("LARECOMP_NO_AUDIO"), "0")) && SDL_InitSubSystem(SDL_INIT_AUDIO)) {
-            SDL_AudioSpec spec = {SDL_AUDIO_S16, (int)a->channels, (int)a->rate};
+            SDL_AudioSpec spec = {SDL_AUDIO_F32, (int)a->channels, (int)a->rate};
             a->stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, NULL, NULL);
-            if (a->stream) {
-                if (getenv("LARECOMP_AUDIO_GAIN")) SDL_SetAudioStreamGain(a->stream, (float)atof(getenv("LARECOMP_AUDIO_GAIN")));
-                SDL_ResumeAudioStreamDevice(a->stream);
-            }
+            if (a->stream) SDL_ResumeAudioStreamDevice(a->stream);
         }
         pthread_create(&a->thread, NULL, audout_thread, a);
         audio_track(NULL, a);

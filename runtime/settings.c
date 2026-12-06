@@ -38,7 +38,7 @@ bool gpu_feature_on(int feature, const char *env) {
 Settings g_settings = {
     .aspect = ASPECT_UNLOCKED,
     .fullscreen = false,
-    .volume = 3.0f,  // (300%: the game's mix comes out ~20-30 dB low, issue #17 - audio.c gain_limit_s16)
+    .volume = 1.0f,  // (100%: audout normalizes PLA's quiet Wwise mix in float32, audio.c)
     .reverb = true,
     .movie_audio = true,
     .rumble = true,
@@ -271,7 +271,7 @@ void settings_load(void) {
     FILE *f = fopen(SETTINGS_FILE, "r");
     if (!f) return;
     char line[1200];
-    bool tip_key = false, aspect_key = false, video_key = false, vol_v2_key = false;
+    bool tip_key = false, aspect_key = false, video_key = false, vol_v2_key = false, vol_v3_key = false;
     while (fgets(line, sizeof line, f)) {
         line[strcspn(line, "\r\n")] = 0;
         char key[64];
@@ -291,6 +291,7 @@ void settings_load(void) {
         }
         if (fields != 2) continue;
         if (!strcmp(key, "volume_v2")) { vol_v2_key = true; continue; }
+        if (!strcmp(key, "volume_v3")) { vol_v3_key = true; continue; }
         if (!strcmp(key, "aspect")) g_settings.aspect = !strcmp(val, "original") ? ASPECT_ORIGINAL : ASPECT_UNLOCKED;
         else if (!strcmp(key, "fullscreen")) g_settings.fullscreen = atoi(val) != 0;
         else if (!strcmp(key, "volume")) g_settings.volume = (float)atof(val);
@@ -431,11 +432,12 @@ void settings_load(void) {
     if (!tip_key) g_settings.menu_tip_seen = true;  // (a settings file from before the note: not a first launch)
     if (!aspect_key) g_settings.aspect_asked = true;  // (likewise: the aspect ratio was chosen already)
     if (!video_key) g_settings.video_rec = VREC_ASK;  // (a file from before the recommendation: offered once, not imposed)
-    // A settings file from before the 300% default (no volume_v2 key) still at 100%: the old default, never touched -
-    // it gets the new one. Any other value was the player's choice and stays.
-    if (!vol_v2_key && g_settings.volume > 0.995f && g_settings.volume < 1.005f) g_settings.volume = 3.0f;
+    // Settings from the 300% era (volume_v2 without volume_v3): divide by 3 so old 300% lands cleanly at 100%
+    // on top of audout's built-in 3x PLA normalization (preserving customized loudness, e.g. 1.60 -> 0.53).
+    // Files without volume_v2 (legacy test fixtures or pre-v2 configs at 1.0) keep their saved value.
+    if (vol_v2_key && !vol_v3_key && g_settings.volume > 0.0f) g_settings.volume /= 3.0f;
     if (g_settings.volume < 0) g_settings.volume = 0;
-    if (g_settings.volume > 8) g_settings.volume = 8;  // (800%: audio.c gain_limit_s16, issue #17)
+    if (g_settings.volume > 3) g_settings.volume = 3;  // (300% max slider on top of normalized base gain)
     if (!(g_settings.mouse_sens >= 0.1f && g_settings.mouse_sens <= 5)) g_settings.mouse_sens = 1.0f;
     if (g_settings.rumble_strength < 25 || g_settings.rumble_strength > 100) g_settings.rumble_strength = 100;
     LOG("[settings] loaded %s\n", SETTINGS_FILE);
@@ -448,7 +450,7 @@ void settings_save(void) {
     fprintf(f, "aspect = %s\n", g_settings.aspect == ASPECT_ORIGINAL ? "original" : "unlocked");
     fprintf(f, "fullscreen = %d\n", g_settings.fullscreen);
     fprintf(f, "volume = %.2f\n", g_settings.volume);
-    fprintf(f, "volume_v2 = 1\n");  // (the 300% default is in place: settings_load leaves 100% alone from now on)
+    fprintf(f, "volume_v3 = 1\n");  // (100% normalized volume default is active)
     fprintf(f, "reverb = %d\n", g_settings.reverb);
     fprintf(f, "movie_audio = %d\n", g_settings.movie_audio);
     fprintf(f, "show_fps = %d\n", g_settings.show_fps);

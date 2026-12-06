@@ -35,6 +35,8 @@ extern "C" {
 #include "../perfmon.h"
 extern int g_game_is_la;  // runtime/kernel.c: Link's Awakening (its own tabs: randomizer, warp, cheats...)
 extern int g_start_screen;
+extern bool g_za_frame_hook, g_fps60_fell_back;  // runtime/hle/framepace.c
+bool am_handheld(void);                          // runtime/services/am.c
 #include "menu.h"
 void input_reset(void);
 void save_editor_draw(float scale);  // save_editor.mm
@@ -463,7 +465,6 @@ static void tab_display(bool in_game) {
         // rate, and whether 60 falls back to 30 by itself (fps60_lock off) - that fallback is the player's own choice,
         // the recommended settings (settings.c) set 60 without it. Shown on the start screen too (saved for the next
         // start); in game only with the frame hook (a supported game version).
-        extern bool g_za_frame_hook, g_fps60_fell_back;
         if (!in_game || g_za_frame_hook) {  // (g_game_is_la stays 1 until the boot: no help on the start screen)
             int fr = g_settings.fps60 ? 1 : 0;
             // (Pokémon Legends: Arceus at 60: runtime/hle/framepace.c rt_pla_is_60fps - the systems that count frames)
@@ -548,7 +549,6 @@ static void tab_display(bool in_game) {
     }
 #endif
     {   // Pokémon Z-A's dynamic resolution (runtime/nvn/vulkan/exec.c vk_counter_mode)
-        extern bool g_za_frame_hook;
         if (g_za_frame_hook) {
             int dr = g_settings.game_drs ? 1 : 0;
             const char *drs[] = {TR("Off (full)", "Desligada (cheia)"), TR("Game's", "Do jogo")};
@@ -561,7 +561,6 @@ static void tab_display(bool in_game) {
         }
     }
     {   // the mode the game is told it runs in (runtime/services/am.c): read when the game starts
-        extern bool g_za_frame_hook;
         if (g_za_frame_hook) {
             int hh = g_settings.opmode;
             const char *modes[] = {TR("Auto (handheld on a Steam Deck)", "Auto (portátil no Steam Deck)"),
@@ -595,6 +594,48 @@ static void tab_display(bool in_game) {
         }
         float sx, sy;
         renderer_get_scale(&sx, &sy);
+        bool hh = g_za_frame_hook && am_handheld();
+        double base_w = hh ? 1280.0 : 1920.0, base_h = hh ? 720.0 : 1080.0;
+        double rw = base_w * sx, rh = base_h * sy;
+        static int prev_res = -1, prev_asp = -1;
+        static float stale_sx = -1, stale_sy = -1;
+        if (prev_res != g_settings.res_mode || prev_asp != g_settings.aspect) {
+            prev_res = g_settings.res_mode;
+            prev_asp = g_settings.aspect;
+            stale_sx = sx;
+            stale_sy = sy;
+        }
+        // On the start screen (no game frames presenting) or right after changing resolution/aspect before the next
+        // present updates g_rs_x/g_rs_y, preview the target render size directly from the active settings.
+        if (!in_game || (sx == stale_sx && sy == stale_sy && g_settings.res_mode != RES_DYNAMIC)) {
+            const ImGuiIO &io = ImGui::GetIO();
+            double fbx = io.DisplayFramebufferScale.x > 0 ? io.DisplayFramebufferScale.x : 1.0;
+            double fby = io.DisplayFramebufferScale.y > 0 ? io.DisplayFramebufferScale.y : 1.0;
+            double dw = io.DisplaySize.x > 0 ? io.DisplaySize.x * fbx : 1920.0;
+            double dh = io.DisplaySize.y > 0 ? io.DisplaySize.y * fby : 1080.0;
+            double fit = fmin(dw / 1920.0, dh / 1080.0);
+            double shape = (g_settings.aspect != ASPECT_ORIGINAL && fabs((dw / dh) / (16.0 / 9.0) - 1.0) > 0.005)
+                         ? (dw / dh) / (16.0 / 9.0) : 1.0;
+            int m = g_settings.res_mode;
+            double h;
+            if (m >= 1 && m <= 8) h = (m == 1 && g_gpu_integrated) ? (720.0 / 1080.0) : (double)m;
+            else if (m == RES_X15) h = 1.5;
+            else if (m == RES_720) h = 720.0 / 1080.0;
+            else {
+                h = (shape != 1.0) ? (dh / 1080.0) : fit;
+                if (hh) h *= 1080.0 / 720.0;
+                if (m == RES_DYNAMIC) h *= output_scale_dynamic_factor();
+                else if (m == RES_Q75) h *= 0.75;
+                else if (m == RES_Q50) h *= 0.5;
+                else if (m == RES_Q25) h *= 0.25;
+            }
+            if (h < 0.1) h = 0.1;
+            rw = base_w * h * shape;
+            rh = base_h * h;
+        } else {
+            stale_sx = -1;
+            stale_sy = -1;
+        }
         char d[1024];
         int n = snprintf(d, sizeof d, TR("How sharp the 3D image is. Match display: your screen's own resolution. Dynamic: "
                                          "as sharp as your GPU keeps at full speed. 720p: the Switch's handheld image - light on the GPU, for the Steam "
@@ -609,7 +650,7 @@ static void tab_display(bool in_game) {
                                          "fracas. Só 1x-4x são exatas: nos outros tamanhos (1.5x, Igual à tela, Dinâmica, "
                                          "as partes) alguns objetos podem sumir por um instante - sendo corrigido.\n\n"
                                          "Renderizando em %.0f x %.0f."),
-                         g_gpu_integrated ? TR(" (1x: 720p on this GPU)", " (1x: 720p nesta GPU)") : "", 1920.0 * sx, 1080.0 * sy);
+                         g_gpu_integrated ? TR(" (1x: 720p on this GPU)", " (1x: 720p nesta GPU)") : "", rw, rh);
         if (g_settings.res_mode == RES_DYNAMIC)
             snprintf(d + n, sizeof d - n, TR(" Dynamic: %.0f%% of the display right now.", " Dinâmica: %.0f%% da tela agora."),
                      output_scale_dynamic_factor() * 100);
@@ -1003,11 +1044,11 @@ static void tab_audio(void) {
     opt_begin("##audio", ImGui::GetFontSize() / 34);
     opt_section(TR("Sound", "Som"));
     float pct = roundf(g_settings.volume * 100);
-    if (opt_slider(TR("Volume", "Volume"), &pct, 0, 800, 10, 300, "%g%%",
-                   TR("The game's volume. 100% is the game's own level; above it, louder, with a limiter that keeps the "
-                      "loud moments from distorting (the game's sound comes out quieter than it should for now, issue #17).",
-                      "O volume do jogo. 100% é o nível do próprio jogo; acima disso, mais alto, com um limitador que "
-                      "evita distorção nos momentos altos (por enquanto o som do jogo sai mais baixo do que deveria, issue #17).")))
+    if (opt_slider(TR("Volume", "Volume"), &pct, 0, 300, 10, 100, "%g%%",
+                   TR("The game's volume. 100% is normalized to full level; above it, louder, with a noise-free peak "
+                      "limiter that keeps the loud moments from distorting.",
+                      "O volume do jogo. 100% é normalizado para o nível cheio; acima disso, mais alto, com um limitador "
+                      "sem chiado que evita distorção nos momentos altos.")))
         g_settings.volume = pct / 100.0f;
     opt_toggle(TR("Room reverb", "Eco dos ambientes"), &g_settings.reverb, true,
                TR("The game's echo in caves, buildings and big rooms.", "O eco do jogo em cavernas, prédios e salas grandes."));
@@ -1076,8 +1117,7 @@ static void tab_game(void) {
                   "Turning it on again takes effect at the next start.",
                   "Mostra \"Jogando PokeLA-Victor\" no seu perfil do Discord enquanto o jogo roda (o Discord precisa estar "
                   "aberto). Ligar de novo vale a partir da próxima vez que abrir o jogo."));
-    opt_section(TR("Draw Distance & Hisui World", "Distância de Visão e Mundo de Hisui"));
-    draw_opt_draw_distance();
+    opt_section(TR("Hisui World", "Mundo de Hisui"));
     {
         if (opt_int(TR("Field of view (FOV)", "Campo de visão (FOV)"), &g_settings.fov, 45, 90, 5, 60, "%d°",
                     TR("Adjusts the 3D camera field of view. Lower values zoom in, higher values zoom out for a wider panoramic perspective of Hisui. Default is 60°.",
