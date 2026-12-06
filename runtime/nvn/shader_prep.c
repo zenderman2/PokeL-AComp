@@ -937,14 +937,8 @@ static void boot_progress(int done, int total) {
 
 void shader_prep_boot(const char *romfs) {
     extern int g_game_is_la;  // (runtime/rt.h)
-    // Precompile before play by default; players on weak GPUs can switch to on-demand in F1 > Video.
-    if (g_game_is_la || !gpu_feature_on(GPU_SHADER_PREP, "LARECOMP_SHADER_PREP")) {
-        const char *e = getenv("LARECOMP_SHADER_PREP");
-        if (!(e && atoi(e))) {
-            if (!g_game_is_la) LOG("[shader] boot precompilation off (on-demand mode for weak GPUs)\n");
-            return;  // (=1 still forces it, Link's Awakening included)
-        }
-    }
+    const char *e = getenv("LARECOMP_SHADER_PREP");
+    if (g_game_is_la ? !(e && atoi(e)) : (e && !atoi(e))) return;
     shader_prep_run(romfs, boot_progress, NULL);
     if (boot_shown) {
         extern void menu_notice(const char *text, int seconds);

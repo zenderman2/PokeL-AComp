@@ -196,6 +196,9 @@ void plat_thread_realtime(uint64_t period_ns) {
     setpriority(PRIO_PROCESS, (id_t)gettid(), -10);  // (per thread on Linux; fails quietly without CAP_SYS_NICE)
 }
 int plat_thread_realtime_check(uint64_t period_ns) { (void)period_ns; return -1; }
+void plat_thread_background(bool bg) {
+    setpriority(PRIO_PROCESS, (id_t)gettid(), bg ? 5 : 0);
+}
 
 // ---- process
 // stdout / stderr go to PokeL-ARecomp.log in the data folder (runtime/paths.h; rt_paths_init runs later, so the same rule

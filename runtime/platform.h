@@ -59,6 +59,7 @@ void plat_thread_perf_core(int role);
 #else
 static inline void plat_thread_perf_core(int role) { (void)role; }
 #endif
+void plat_thread_background(bool bg);  // lower/restore background compiler thread priority so frame threads never starve
 
 // ---- process
 void plat_init(void);                                // first thing in main()

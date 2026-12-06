@@ -150,8 +150,8 @@ static uint64_t pla_frame_dt_ns(uint32_t slot, uint64_t default_ns) {
             cur_dt_ns = target_ns;
         } else {
             // Clamp to the active mode's target frame time floor and 20 FPS ceiling (50 ms) max step;
-            // in 30 FPS mode, absorb minor sleep/present jitter within 1.7 ms of 33.33 ms so 30 FPS stays rock-steady
-            if (!fps60 && real_ns <= 35000000ull) {
+            // in 30 FPS mode, absorb minor sleep/present jitter up to 40 ms so 30 FPS stays rock-steady
+            if (!fps60 && real_ns <= 40000000ull) {
                 cur_dt_ns = target_ns;
             } else {
                 if (real_ns < target_ns) real_ns = target_ns;

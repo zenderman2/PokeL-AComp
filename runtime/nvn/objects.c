@@ -1021,7 +1021,7 @@ static void present_pace(int interval) {
     if (interval > 4) interval = 1;  // (not a sane interval: the console's default)
     uint64_t period = 16666667ull * (uint64_t)interval, now = plat_now_ns();
     if (next > now && next - now <= period) plat_sleep_until_ns(next);
-    else next = now;  // (first frame, or more than a period late: no catching up)
+    else if (!next || now - next >= period) next = now;  // (first frame, or a full period late: no catching up)
     next += period;
 }
 
@@ -1043,6 +1043,7 @@ NVN(nvnQueuePresentTexture) {
         present_pace(w->interval);
         backend_present(HOST(NvnTexture, w->textures[i]));
         if (i < 8) w->present_seq[i] = renderer_fence_seq();  // (the submission just presented)
+        pla_draw_distance_tick(plat_now_ns());
     }
 }
 

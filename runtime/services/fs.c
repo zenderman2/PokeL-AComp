@@ -826,13 +826,44 @@ static void *mem_find(const void *buf, size_t blen, const void *pat, size_t plen
     return NULL;
 }
 
+static pthread_mutex_t dd_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_dyn_dd_tier = -1;
+static int g_dyn_dd_mode = -1;
+
+static int dd_max_tier_for_mode(int mode) {
+    if (mode == DRAW_DISTANCE_DYN_ULTRA) return DRAW_DISTANCE_ULTRA;
+    if (mode == DRAW_DISTANCE_DYN_HIGH) return DRAW_DISTANCE_HIGH;
+    if (mode >= DRAW_DISTANCE_LOW && mode <= DRAW_DISTANCE_ULTRA) return mode;
+    return DRAW_DISTANCE_HIGH;
+}
+
+int pla_draw_distance_effective(void) {
+    int mode = g_settings.draw_distance;
+    if (mode != DRAW_DISTANCE_DYN_HIGH && mode != DRAW_DISTANCE_DYN_ULTRA)
+        return (mode >= DRAW_DISTANCE_LOW && mode <= DRAW_DISTANCE_ULTRA) ? mode : DRAW_DISTANCE_HIGH;
+    pthread_mutex_lock(&dd_lock);
+    if (g_dyn_dd_mode != mode || g_dyn_dd_tier < DRAW_DISTANCE_LOW || g_dyn_dd_tier > dd_max_tier_for_mode(mode)) {
+        g_dyn_dd_mode = mode;
+        g_dyn_dd_tier = dd_max_tier_for_mode(mode);
+    }
+    int tier = g_dyn_dd_tier;
+    pthread_mutex_unlock(&dd_lock);
+    return tier;
+}
+
 static void pla_draw_distance_values(const char **poke_rad, const char **npc_rad, const char **tree_vis) {
-    *poke_rad = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "150" :
-                (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "60" : "40";
-    *npc_rad  = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "150" :
-                (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "65" : "55";
-    *tree_vis = (g_settings.draw_distance >= DRAW_DISTANCE_ULTRA) ? "800" :
-                (g_settings.draw_distance == DRAW_DISTANCE_HIGH)  ? "300" : "200";
+    int tier = pla_draw_distance_effective();
+    switch (tier) {
+    case DRAW_DISTANCE_LOW:
+        *poke_rad = "30";  *npc_rad = "41";  *tree_vis = "150"; break;  // ~25% below Switch native
+    case DRAW_DISTANCE_STANDARD:
+        *poke_rad = "40";  *npc_rad = "55";  *tree_vis = "200"; break;  // Switch native
+    case DRAW_DISTANCE_ULTRA:
+        *poke_rad = "150"; *npc_rad = "150"; *tree_vis = "800"; break;  // Ultra (4x)
+    case DRAW_DISTANCE_HIGH:
+    default:
+        *poke_rad = "60";  *npc_rad = "65";  *tree_vis = "300"; break;  // High (2.5x)
+    }
 }
 
 static void pla_patch_field_cfg_range(uint8_t *dst, uint64_t size, uint64_t off, uint64_t f_start, uint64_t f_size) {
@@ -925,7 +956,50 @@ static void pla_draw_distance_filter(uint8_t *dst, uint64_t size, uint64_t off) 
     }
 }
 
-void pla_draw_distance_apply_live(void) {
+typedef struct {
+    uint8_t *l_poke, *p_poke, *sig_poke;
+    uint8_t *l_npc, *p_npc;
+    uint8_t *l_tree, *p_tree;
+} DdLiveHit;
+#define DD_LIVE_MAX 16
+static DdLiveHit dd_hits[DD_LIVE_MAX];
+static int ndd_hits;
+
+static void dd_write_hits(const char *poke_rad, const char *npc_rad, const char *tree_vis,
+                          uint32_t len_poke, uint32_t len_npc, uint32_t len_tree, int *out_patched) {
+    int patched = 0;
+    const char *sig1 = "kArea00NpcPokeLoadRadius";
+    size_t sig1_len = strlen(sig1);
+    for (int i = 0; i < ndd_hits; i++) {
+        DdLiveHit *h = &dd_hits[i];
+        if (!h->sig_poke || memcmp(h->sig_poke, sig1, sig1_len) != 0) {
+            ndd_hits = 0;  // memory moved/freed (area reload): trigger one clean rescan
+            *out_patched = 0;
+            return;
+        }
+        if (h->p_poke && h->l_poke) {
+            memcpy(h->l_poke, &len_poke, 4);
+            memset(h->p_poke, 0, 4);
+            memcpy(h->p_poke, poke_rad, len_poke);
+            patched++;
+        }
+        if (h->p_npc && h->l_npc) {
+            memcpy(h->l_npc, &len_npc, 4);
+            memset(h->p_npc, 0, 4);
+            memcpy(h->p_npc, npc_rad, len_npc);
+            patched++;
+        }
+        if (h->p_tree && h->l_tree) {
+            memcpy(h->l_tree, &len_tree, 4);
+            memset(h->p_tree, 0, 4);
+            memcpy(h->p_tree, tree_vis, len_tree);
+            patched++;
+        }
+    }
+    *out_patched = patched;
+}
+
+static void pla_draw_distance_apply_internal(bool log_update) {
     if (g_settings.draw_distance < 0 || g_settings.draw_distance >= N_DRAW_DISTANCES) return;
 
     const char *poke_rad, *npc_rad, *tree_vis;
@@ -935,67 +1009,131 @@ void pla_draw_distance_apply_live(void) {
     uint32_t len_npc  = (uint32_t)strlen(npc_rad);
     uint32_t len_tree = (uint32_t)strlen(tree_vis);
 
-    extern int kernel_data_regions(uint64_t *addr, uint64_t *size, int max);
-    uint64_t ra[64], rs[64];
-    int nr = kernel_data_regions(ra, rs, 64);
     int patched = 0;
+    if (ndd_hits > 0) dd_write_hits(poke_rad, npc_rad, tree_vis, len_poke, len_npc, len_tree, &patched);
 
-    const char *sig1 = "kArea00NpcPokeLoadRadius";
-    size_t sig1_len = strlen(sig1);
+    if (ndd_hits == 0) {
+        extern int kernel_data_regions(uint64_t *addr, uint64_t *size, int max);
+        uint64_t ra[64], rs[64];
+        int nr = kernel_data_regions(ra, rs, 64);
 
-    for (int i = 0; i < nr; i++) {
-        uint8_t *base = (uint8_t *)(uintptr_t)ra[i];
-        uint64_t sz = rs[i];
-        if (sz < 200) continue;
+        const char *sig1 = "kArea00NpcPokeLoadRadius";
+        size_t sig1_len = strlen(sig1);
 
-        for (uint64_t k = 0; k + sig1_len <= sz; ) {
-            uint8_t *hit = (uint8_t *)mem_find(base + k, (size_t)(sz - k), sig1, sig1_len);
-            if (!hit) break;
+        for (int i = 0; i < nr && ndd_hits < DD_LIVE_MAX; i++) {
+            uint8_t *base = (uint8_t *)(uintptr_t)ra[i];
+            uint64_t sz = rs[i];
+            if (sz < 200) continue;
 
-            if ((size_t)(hit - base) >= 28) {
-                uint8_t *p_poke = hit - 24;
-                uint8_t *l_poke = hit - 28;
-                memcpy(l_poke, &len_poke, 4);
-                memset(p_poke, 0, 4);
-                memcpy(p_poke, poke_rad, strlen(poke_rad));
-                patched++;
+            for (uint64_t k = 0; k + sig1_len <= sz && ndd_hits < DD_LIVE_MAX; ) {
+                uint8_t *hit = (uint8_t *)mem_find(base + k, (size_t)(sz - k), sig1, sig1_len);
+                if (!hit) break;
+
+                DdLiveHit rec = {0};
+                if ((size_t)(hit - base) >= 28) {
+                    rec.sig_poke = hit;
+                    rec.p_poke = hit - 24;
+                    rec.l_poke = hit - 28;
+                }
+
+                const char *sig2 = "kArea00NpcLoadRadius";
+                size_t sig2_len = strlen(sig2);
+                uint64_t s2_start = (hit - base > 200) ? (hit - base - 200) : 0;
+                uint64_t s2_end = (hit - base + 600 < sz) ? (hit - base + 600) : sz;
+                uint8_t *hit2 = (uint8_t *)mem_find(base + s2_start, (size_t)(s2_end - s2_start), sig2, sig2_len);
+                if (hit2 && (size_t)(hit2 - base) >= 28) {
+                    rec.p_npc = hit2 - 24;
+                    rec.l_npc = hit2 - 28;
+                }
+
+                const char *sig3 = "kTreeVisibleDistance";
+                size_t sig3_len = strlen(sig3);
+                uint64_t s3_start = (hit - base > 200) ? (hit - base - 200) : 0;
+                uint64_t s3_end = (hit - base + 2048 < sz) ? (hit - base + 2048) : sz;
+                uint8_t *hit3 = (uint8_t *)mem_find(base + s3_start, (size_t)(s3_end - s3_start), sig3, sig3_len);
+                if (hit3 && (size_t)(hit3 - base) >= 36) {
+                    rec.p_tree = hit3 - 32;
+                    rec.l_tree = hit3 - 36;
+                }
+
+                if (rec.sig_poke) dd_hits[ndd_hits++] = rec;
+                k = (hit - base) + sig1_len;
             }
-
-            const char *sig2 = "kArea00NpcLoadRadius";
-            size_t sig2_len = strlen(sig2);
-            uint64_t s2_start = (hit - base > 200) ? (hit - base - 200) : 0;
-            uint64_t s2_end = (hit - base + 600 < sz) ? (hit - base + 600) : sz;
-            uint8_t *hit2 = (uint8_t *)mem_find(base + s2_start, (size_t)(s2_end - s2_start), sig2, sig2_len);
-            if (hit2 && (size_t)(hit2 - base) >= 28) {
-                uint8_t *p_npc = hit2 - 24;
-                uint8_t *l_npc = hit2 - 28;
-                memcpy(l_npc, &len_npc, 4);
-                memset(p_npc, 0, 4);
-                memcpy(p_npc, npc_rad, strlen(npc_rad));
-                patched++;
-            }
-
-            const char *sig3 = "kTreeVisibleDistance";
-            size_t sig3_len = strlen(sig3);
-            uint64_t s3_start = (hit - base > 200) ? (hit - base - 200) : 0;
-            uint64_t s3_end = (hit - base + 2048 < sz) ? (hit - base + 2048) : sz;
-            uint8_t *hit3 = (uint8_t *)mem_find(base + s3_start, (size_t)(s3_end - s3_start), sig3, sig3_len);
-            if (hit3 && (size_t)(hit3 - base) >= 36) {
-                uint8_t *p_tree = hit3 - 32;
-                uint8_t *l_tree = hit3 - 36;
-                memcpy(l_tree, &len_tree, 4);
-                memset(p_tree, 0, 4);
-                memcpy(p_tree, tree_vis, strlen(tree_vis));
-                patched++;
-            }
-
-            k = (hit - base) + sig1_len;
         }
+        if (ndd_hits > 0) dd_write_hits(poke_rad, npc_rad, tree_vis, len_poke, len_npc, len_tree, &patched);
     }
 
-    g_field_cfg_patched_log = false;
-    LOG("[draw-distance] live update: preset %s (NPC/Poke: %s, Tree: %s, memory instances updated: %d)\n",
-        g_draw_distances[g_settings.draw_distance], poke_rad, tree_vis, patched);
+    if (log_update) {
+        g_field_cfg_patched_log = false;
+        LOG("[draw-distance] live update: %s -> %s (NPC/Poke: %s/%s, Tree: %s, instances: %d)\n",
+            g_draw_distances[g_settings.draw_distance], g_draw_distances[pla_draw_distance_effective()],
+            npc_rad, poke_rad, tree_vis, patched);
+    }
+}
+
+void pla_draw_distance_apply_live(void) {
+    pthread_mutex_lock(&dd_lock);
+    g_dyn_dd_mode = g_settings.draw_distance;
+    g_dyn_dd_tier = dd_max_tier_for_mode(g_settings.draw_distance);
+    pthread_mutex_unlock(&dd_lock);
+    pla_draw_distance_apply_internal(true);
+}
+
+void pla_draw_distance_tick(uint64_t now_ns) {
+    extern int g_game_is_la;
+    if (g_game_is_la) return;
+    int mode = g_settings.draw_distance;
+    if (mode != DRAW_DISTANCE_DYN_HIGH && mode != DRAW_DISTANCE_DYN_ULTRA) return;
+
+    static uint64_t win_t0;
+    static uint32_t frames;
+    static int bad_sec, good_sec, last_mode = -1;
+    if (last_mode != mode) {
+        last_mode = mode;
+        win_t0 = now_ns;
+        frames = 0;
+        bad_sec = good_sec = 0;
+        return;
+    }
+    if (!win_t0) { win_t0 = now_ns; return; }
+    frames++;
+    uint64_t dt = now_ns - win_t0;
+    if (dt < 1000000000ull) return;
+    win_t0 = now_ns;
+    uint32_t f = frames;
+    frames = 0;
+    if (dt > 3000000000ull) { bad_sec = good_sec = 0; return; }  // ignore long load/prep stalls
+
+    extern bool rt_pla_is_60fps(void);
+    double fps = (double)f * 1e9 / (double)dt;
+    double target = rt_pla_is_60fps() ? 60.0 : 30.0;
+    int max_tier = dd_max_tier_for_mode(mode);
+
+    int next_tier = -1;
+    pthread_mutex_lock(&dd_lock);
+    if (g_dyn_dd_mode != mode || g_dyn_dd_tier < DRAW_DISTANCE_LOW || g_dyn_dd_tier > max_tier) {
+        g_dyn_dd_mode = mode;
+        g_dyn_dd_tier = max_tier;
+    }
+    int cur = g_dyn_dd_tier;
+    if (fps < target * 0.90) {
+        good_sec = 0;
+        if (++bad_sec >= 2 && cur > DRAW_DISTANCE_LOW) {
+            next_tier = g_dyn_dd_tier = cur - 1;
+            bad_sec = 0;
+        }
+    } else if (fps >= target * 0.97) {
+        bad_sec = 0;
+        if (++good_sec >= 6 && cur < max_tier) {
+            next_tier = g_dyn_dd_tier = cur + 1;
+            good_sec = 0;
+        }
+    } else {
+        bad_sec = good_sec = 0;
+    }
+    pthread_mutex_unlock(&dd_lock);
+
+    if (next_tier >= 0) pla_draw_distance_apply_internal(true);
 }
 
 // Virtual RomFS image read: original bytes, with the patched file table and appended replacement files.

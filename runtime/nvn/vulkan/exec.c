@@ -983,7 +983,6 @@ static _Atomic uint64_t worker_t0[MAX_WORKERS + 1], translator_t0;  // (+1: the 
 static _Atomic int nworkers;
 static _Atomic uint64_t builds_done;  // (shaders / pipelines built, all session: renderer_shader_builds)
 static _Atomic int prep_pending;
-static int live_busy;  // (jobs_lock held) live gameplay workers active when prep_pending == 0
 // Shader work for runtime/hle/framepace.c (seconds spent building shaders don't count against 60 fps): the builds
 // done so far, top bit set while one is being built
 uint64_t renderer_shader_builds(void) {
@@ -995,45 +994,24 @@ uint64_t renderer_shader_builds(void) {
 
 static __thread int t_worker = -1;   // (this thread's worker slot; -1: not a worker. vk_compile_abandon)
 static __thread bool t_prep_job;     // (a shader preparation job: counted in prep_pending)
-static __thread bool t_live_job;     // (a throttled live-gameplay job counted in live_busy)
 static __thread _Atomic int *t_build_state;  // (the Pipe being built: its state)
 static __thread int t_build_slot;
 static void *worker(void *a) {
     int me = (int)(intptr_t)a;
     t_worker = me;
+    bool cur_bg = false;
     for (;;) {
         pthread_mutex_lock(&jobs_lock);
-        int n = atomic_load(&nworkers);
-        int cap = 0;
-        bool is_live = false;
-        for (;;) {
-            if (jobs_head) {
-                if (jobs_head->state && atomic_load(&prep_pending) == 0) {
-                    cap = n >= 8 ? 4 : n >= 6 ? 3 : 2;
-                    if (cap > n) cap = n;
-                    if (live_busy < cap) { is_live = true; break; }
-                } else {
-                    break;
-                }
-            }
-            pthread_cond_wait(&jobs_cond, &jobs_lock);
-        }
+        while (!jobs_head) pthread_cond_wait(&jobs_cond, &jobs_lock);
         Job *j = jobs_head;
         jobs_head = j->next;
         if (!jobs_head) jobs_tail = NULL;
-        if (is_live) live_busy++;
+        bool want_bg = (j->state != NULL && atomic_load(&prep_pending) == 0);
         pthread_mutex_unlock(&jobs_lock);
-        t_live_job = is_live;
+        if (want_bg != cur_bg) { plat_thread_background(want_bg); cur_bg = want_bg; }
         atomic_store(&worker_t0[me], SDL_GetTicksNS());
         j->fn(j->arg);
         atomic_store(&worker_t0[me], 0);
-        if (t_live_job) {
-            t_live_job = false;
-            pthread_mutex_lock(&jobs_lock);
-            live_busy--;
-            pthread_cond_broadcast(&jobs_cond);
-            pthread_mutex_unlock(&jobs_lock);
-        }
         free(j);
     }
     return NULL;
@@ -1086,10 +1064,10 @@ static void run_job(void (*fn)(void *), void *arg, _Atomic int *state) {
     static bool started;
     if (!started) {
         started = true;
-        // first entry into an area builds dozens of pipelines at once: use most of the CPU (draws wait for them)
+        // Use nearly all available cores (workers drop to background priority during live gameplay so frame threads never starve)
         int n = plat_cpu_count();  // (the process's affinity mask: a process held to a few cores, few workers)
         if (n <= 0) n = SDL_GetNumLogicalCPUCores();
-        n -= (n > 8 ? 2 : 1);
+        if (n > 4) n -= 1;
         if (n < 4) n = 4;
         if (n > MAX_WORKERS) n = MAX_WORKERS;
         nworkers = n;
@@ -3051,13 +3029,6 @@ bool vk_compile_abandon(void) {
     atomic_fetch_add(&builds_done, 1);
     atomic_store(t_build_state, 2);
     if (t_prep_job) prep_pending--;
-    if (t_live_job) {
-        t_live_job = false;
-        pthread_mutex_lock(&jobs_lock);
-        live_busy--;
-        pthread_cond_broadcast(&jobs_cond);
-        pthread_mutex_unlock(&jobs_lock);
-    }
     atomic_store(&worker_t0[t_worker], 0);
     pthread_t t;
     if (t_worker < MAX_WORKERS) pthread_create(&t, NULL, worker, (void *)(intptr_t)t_worker);  // (an urgent build's: none)
@@ -7449,8 +7420,9 @@ static void draw_(CmdRec *r, bool indexed) {
             }
         }
         for (int i = 0; i < nskip; i++) if (last_hash == skip[i]) { SKIP(SK_DEBUG_SKIP); return; }
+        extern int g_game_is_la;
         extern bool pot_level_active(void);
-        if (last_hash == 0xa2177dbb72197bd9ull && pot_level_active()) { SKIP(SK_HIDDEN); return; }
+        if (g_game_is_la && last_hash == 0xa2177dbb72197bd9ull && pot_level_active()) { SKIP(SK_HIDDEN); return; }
         if (g_debug_frame && getenv("LARECOMP_LOG_FSHASH")) LOG("[fshash] fs=%llx hash %016llx\n", (unsigned long long)fs, (unsigned long long)last_hash);
         g_cur_fs_hash = last_hash;
         extern void widescreen_backdrop_seen(uint64_t hash);
@@ -7650,7 +7622,8 @@ static void draw_(CmdRec *r, bool indexed) {
     if (hook_pass < 0) hook_pass = getenv("LARECOMP_VK_NO_HOOK_PASS") == NULL;
     NvnTexture *ftex[64];
     bool fknown = true;
-    if (hook_pass) {
+    extern int g_game_is_la;
+    if (hook_pass && g_game_is_la) {
         fknown = false;
         for (int i = 0; i < pr->fi->ntex; i++) {
             ftex[i] = shader_texture_object(1, &pr->fi->tex[i]);
@@ -7659,12 +7632,14 @@ static void draw_(CmdRec *r, bool indexed) {
         }
         prof_hook_draws++;
         if (fknown) prof_hook_known++;
+    } else if (!g_game_is_la) {
+        fknown = false;
     }
-#define FTEX(i) (hook_pass ? ftex[i] : shader_texture_object(1, &pr->fi->tex[i]))
+#define FTEX(i) ((hook_pass && g_game_is_la) ? ftex[i] : shader_texture_object(1, &pr->fi->tex[i]))
     {   // the Items page's cursor brackets while the cursor is on the companion card (runtime/hle/pets.c)
         extern bool pets_hide_item_cursor(void);
         extern bool texpatch_is_item_cursor(int id);
-        if (pets_hide_item_cursor() && fknown)
+        if (g_game_is_la && pets_hide_item_cursor() && fknown)
             for (int i = 0; i < pr->fi->ntex; i++) {
                 NvnTexture *t = FTEX(i);
                 const TexBackend *b = t ? (const TexBackend *)t->backend : NULL;
@@ -7673,7 +7648,7 @@ static void draw_(CmdRec *r, bool indexed) {
     }
     float tint[RECOLOUR_TINT_FLOATS] = {0};
     int recol[2] = {0, 0};  // Cosmetics recolour textures' classes (runtime/nvn/recolour.c)
-    if (pr->fi->uses_tint) {
+    if (g_game_is_la && pr->fi->uses_tint) {
         for (int i = 0; i < pr->fi->ntex && fknown; i++) {
             NvnTexture *t = FTEX(i);
             const TexBackend *b = t ? (const TexBackend *)t->backend : NULL;
@@ -7723,17 +7698,19 @@ static void draw_(CmdRec *r, bool indexed) {
         tex_fr[1][i][0] = fr[0]; tex_fr[1][i][1] = fr[1];
         // the Hint Sheet (runtime/hle/hint_sheet.c): the dungeon map's icon in place of the first bottle's
         // (tp read after texture_info: its upload check may have identified the texture just now)
-        NvnTexture *t = FTEX(i);
-        const TexBackend *b = t ? (const TexBackend *)t->backend : NULL;
-        extern int texpatch_bottle_kind(int id);
-        if (b && b->tp > 0 && texpatch_bottle_kind(b->tp - 1) == 1) {
-            extern bool hint_sheet_icon_draw(const float *ui, uint32_t ui_size);
-            extern NvnTexture *texpatch_hint_icon(void);
-            NvnTexture *ht;
-            if (hint_sheet_icon_draw((const float *)(uintptr_t)st.ubuf[0][0].addr, (uint32_t)st.ubuf[0][0].size) &&
-                (ht = texpatch_hint_icon())) {
-                static NvnTextureView none;
-                fii[i].imageView = vk_view(ht, &none, false, false, pr->fi->tex[i].type);
+        if (g_game_is_la) {
+            NvnTexture *t = FTEX(i);
+            const TexBackend *b = t ? (const TexBackend *)t->backend : NULL;
+            extern int texpatch_bottle_kind(int id);
+            if (b && b->tp > 0 && texpatch_bottle_kind(b->tp - 1) == 1) {
+                extern bool hint_sheet_icon_draw(const float *ui, uint32_t ui_size);
+                extern NvnTexture *texpatch_hint_icon(void);
+                NvnTexture *ht;
+                if (hint_sheet_icon_draw((const float *)(uintptr_t)st.ubuf[0][0].addr, (uint32_t)st.ubuf[0][0].size) &&
+                    (ht = texpatch_hint_icon())) {
+                    static NvnTextureView none;
+                    fii[i].imageView = vk_view(ht, &none, false, false, pr->fi->tex[i].type);
+                }
             }
         }
     }
@@ -7974,7 +7951,7 @@ static void draw_(CmdRec *r, bool indexed) {
     uint32_t run_at[MAX_RUNS], run_n[MAX_RUNS];
     bool run_gold[MAX_RUNS];
     int nruns = 0;
-    if (pr->fi->uses_tint && (pr->vi->ssbo_read & 1) && st.sbuf[0][0].addr) {
+    if (g_game_is_la && pr->fi->uses_tint && (pr->vi->ssbo_read & 1) && st.sbuf[0][0].addr) {
         extern bool pot_glow_active(void);
         extern bool pot_instance_gold(const float *m);
         uint64_t recs = st.sbuf[0][0].size / 64;

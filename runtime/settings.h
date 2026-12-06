@@ -134,7 +134,7 @@ typedef struct {
     int ui_lang;      // UI_LANG_*: the start screen's language (runtime/ui/launcher.mm); auto = the system's
     // mods/ folders (runtime/services/fs.c layers them): '|' between names. order: first wins where two replace the
     // same file (folders not listed come after, by name); off: not loaded. Edited on the start screen's Mods page.
-    int draw_distance;        // DRAW_DISTANCE_*: 0 Standard (1x), 1 High (2.5x), 2 Ultra (4x)
+    int draw_distance;        // DRAW_DISTANCE_*: 0 Low (-25%), 1 Standard (1x), 2 High (2.5x), 3 Ultra (4x), 4 Dynamic (2.5x), 5 Dynamic (4x)
     int fov;                  // 3D Camera FOV in degrees: 45 to 90 (default: 60)
     char mods_order[1024];
     char mods_off[1024];
@@ -145,9 +145,19 @@ typedef struct {
 #define FOV_MAX 90
 
 
-enum { DRAW_DISTANCE_STANDARD = 0, DRAW_DISTANCE_HIGH = 1, DRAW_DISTANCE_ULTRA = 2, N_DRAW_DISTANCES = 3 };
+enum {
+    DRAW_DISTANCE_LOW = 0,
+    DRAW_DISTANCE_STANDARD = 1,
+    DRAW_DISTANCE_HIGH = 2,
+    DRAW_DISTANCE_ULTRA = 3,
+    DRAW_DISTANCE_DYN_HIGH = 4,
+    DRAW_DISTANCE_DYN_ULTRA = 5,
+    N_DRAW_DISTANCES = 6
+};
 extern const char *const g_draw_distances[N_DRAW_DISTANCES];
 void pla_draw_distance_apply_live(void);
+int pla_draw_distance_effective(void);
+void pla_draw_distance_tick(uint64_t now_ns);
 enum { N_ENEMY_COLOUR_MODES = 3, N_SCREEN_FILTERS = 6 };
 extern const char *const g_screen_filters[N_SCREEN_FILTERS];  // (the menu's names)
 extern const char *const g_enemy_colour_modes[N_ENEMY_COLOUR_MODES];  // (the menu's names)

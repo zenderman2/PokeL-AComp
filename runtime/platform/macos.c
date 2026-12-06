@@ -164,6 +164,9 @@ void plat_thread_guest(int prio) {
     if (on < 0) on = !getenv("LARECOMP_THREAD_QOS") || atoi(getenv("LARECOMP_THREAD_QOS")) != 0;
     if (on) pthread_set_qos_class_self_np(prio <= 44 ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED, 0);
 }
+void plat_thread_background(bool bg) {
+    pthread_set_qos_class_self_np(bg ? QOS_CLASS_UTILITY : QOS_CLASS_DEFAULT, 0);
+}
 
 bool plat_exe_path(char *buf, size_t size) {
     uint32_t len = (uint32_t)size;

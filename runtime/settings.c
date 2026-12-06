@@ -19,8 +19,8 @@ static const char *settings_file(void) {
 
 const char *const g_enemy_colour_modes[N_ENEMY_COLOUR_MODES] = {"Off", "Random per seed", "Random every load"};
 static const char *const k_enemy_colour_keys[N_ENEMY_COLOUR_MODES] = {"off", "seed", "load"};  // (larecomp.ini)
-const char *const g_draw_distances[N_DRAW_DISTANCES] = {"Standard (1x)", "High (2.5x)", "Ultra (4x)"};
-static const char *const k_draw_distance_keys[N_DRAW_DISTANCES] = {"standard", "high", "ultra"};
+const char *const g_draw_distances[N_DRAW_DISTANCES] = {"Low (-25%)", "Standard (1x)", "High (2.5x)", "Ultra (4x)", "Dynamic (2.5x)", "Dynamic (4x)"};
+static const char *const k_draw_distance_keys[N_DRAW_DISTANCES] = {"low", "standard", "high", "ultra", "dynamic_high", "dynamic_ultra"};
 const char *const g_screen_filters[N_SCREEN_FILTERS] = {"Off", "Game Boy", "Game Boy Color", "Grayscale", "Hisui Vibrant", "Hisui Cinematic"};
 static const char *const k_screen_filter_keys[N_SCREEN_FILTERS] = {"off", "gameboy", "gameboy_color", "grayscale", "hisui_vibrant", "hisui_cinematic"};
 
@@ -54,7 +54,7 @@ Settings g_settings = {
     .aniso16 = true,
     .tex_hd = true,
     .screen_filter = 4,       // Hisui Vibrant (Recommended)
-    .draw_distance = DRAW_DISTANCE_HIGH, // High (2.5x - Recommended)
+    .draw_distance = DRAW_DISTANCE_DYN_HIGH, // Dynamic up to 2.5x (Recommended)
     .fov = 60,                // 60° (Default)
     .shadow_res = 1,
     .shadow_sharp = 1,
@@ -539,7 +539,9 @@ void settings_save(void) {
     }
     fprintf(f, "enemy_colours = %s\n", k_enemy_colour_keys[g_settings.enemy_colours]);
     fprintf(f, "screen_filter = %s\n", k_screen_filter_keys[g_settings.screen_filter]);
-    fprintf(f, "draw_distance = %s\n", k_draw_distance_keys[g_settings.draw_distance]);
+    fprintf(f, "draw_distance = %s\n",
+            k_draw_distance_keys[g_settings.draw_distance >= 0 && g_settings.draw_distance < N_DRAW_DISTANCES
+                                     ? g_settings.draw_distance : DRAW_DISTANCE_DYN_HIGH]);
     fprintf(f, "fov = %d\n", g_settings.fov >= FOV_MIN && g_settings.fov <= FOV_MAX ? g_settings.fov : FOV_DEFAULT);
     bind_settings_save(f);
     fprintf(f, "rando_seed = %s\n", g_settings.rando_seed);

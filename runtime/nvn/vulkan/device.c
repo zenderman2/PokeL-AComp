@@ -667,11 +667,16 @@ static void pipeline_cache_tag(char *out, size_t n) {
     shader_cache_tag(out, n, gpu);
 }
 
-static void *pipeline_cache_saver(void *a) {  // every 3 minutes, when it grew
+static void *pipeline_cache_saver(void *a) {  // every 3 minutes, when idle / not in active world play
     (void)a;
+    extern bool world_on_screen(void);
     for (;;) {
         SDL_Delay(180000);
         if (rq_stopping()) break;  // (quitting: backend_quit saves it)
+        // Serializing a 100+ MB NVIDIA pipeline cache mid-frame causes a ~160-500 ms stall; defer while in active play
+        // once the boot cache is already on disk (backend_quit still saves on exit/reboot).
+        while (!rq_stopping() && pcache_saved >= (8u << 20) && world_on_screen()) SDL_Delay(10000);
+        if (rq_stopping()) break;
         vk_pipeline_cache_save();
     }
     return NULL;

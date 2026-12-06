@@ -115,12 +115,27 @@ static uint32_t *no_contraction(uint32_t *spv, size_t *nwords) {
 // No spirv-opt by default: it rewrote the depth pre-pass and colour-pass vertex shaders differently enough that
 // their depths stopped matching (EQUAL test: black holes in foliage), and it was most of the compile time; the
 // driver optimises anyway. LARECOMP_VK_OPT=1 turns it back on (experiments).
-uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords) {
-    uint64_t h = src_hash(src, stage);
-    static int nocache = -1;
-    if (nocache < 0) nocache = ENV("LARECOMP_VK_NO_SPIRV_CACHE") != NULL;
-    uint32_t *out = nocache ? NULL : cache_load(h, nwords);
-    if (out) return out;
+typedef struct SpvMemEnt {
+    uint64_t hash;
+    uint32_t *words;
+    size_t nwords;
+    bool building, failed;
+    struct SpvMemEnt *next;
+} SpvMemEnt;
+#define SPV_MEM_BUCKETS 2048
+#define SPV_MEM_MAX_BYTES (96ull << 20)
+static SpvMemEnt *spv_buckets[SPV_MEM_BUCKETS];
+static size_t spv_mem_bytes;
+static pthread_mutex_t spv_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t spv_cv = PTHREAD_COND_INITIALIZER;
+
+static SpvMemEnt *spv_find_locked(uint64_t h) {
+    for (SpvMemEnt *e = spv_buckets[h & (SPV_MEM_BUCKETS - 1)]; e; e = e->next)
+        if (e->hash == h) return e;
+    return NULL;
+}
+
+static uint32_t *spv_compile_uncached(const char *src, int stage, const char *name, size_t *nwords) {
     static __thread shaderc_compiler_t comp;
     if (!comp) comp = shaderc_compiler_initialize();
     shaderc_compile_options_t o = shaderc_compile_options_initialize();
@@ -130,6 +145,7 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
                                                                                   : shaderc_optimization_level_zero);
     shaderc_compilation_result_t r = shaderc_compile_into_spv(comp, src, strlen(src), kind_of(stage), name, "main", o);
     shaderc_compile_options_release(o);
+    uint32_t *out = NULL;
     if (shaderc_result_get_compilation_status(r) != shaderc_compilation_status_success) {
         static int nlog;
         if (nlog++ < 20) LOG("[shader] %s: GLSL compile failed:\n%s\n%s\n", name, shaderc_result_get_error_message(r), src);
@@ -139,9 +155,69 @@ uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t 
         memcpy(out, shaderc_result_get_bytes(r), n);
         *nwords = n / 4;
         if (stage == STAGE_VERTEX) out = no_contraction(out, nwords);
-        if (!nocache) cache_store(h, out, *nwords);
     }
     shaderc_result_release(r);
+    return out;
+}
+
+uint32_t *vk_glsl_to_spirv(const char *src, int stage, const char *name, size_t *nwords) {
+    uint64_t h = src_hash(src, stage);
+    static int nocache = -1;
+    if (nocache < 0) nocache = ENV("LARECOMP_VK_NO_SPIRV_CACHE") != NULL;
+    if (nocache) return spv_compile_uncached(src, stage, name, nwords);
+
+    pthread_mutex_lock(&spv_mu);
+    SpvMemEnt *e = spv_find_locked(h);
+    while (e && e->building) {
+        pthread_cond_wait(&spv_cv, &spv_mu);
+        e = spv_find_locked(h);
+    }
+    if (e) {
+        if (e->failed) { pthread_mutex_unlock(&spv_mu); return NULL; }
+        if (e->words) {
+            uint32_t *cp = malloc(e->nwords * 4);
+            if (cp) {
+                memcpy(cp, e->words, e->nwords * 4);
+                *nwords = e->nwords;
+            }
+            pthread_mutex_unlock(&spv_mu);
+            return cp;
+        }
+        e->building = true;  // past RAM budget: fall through to disk cache under single-flight guard
+    } else {
+        e = calloc(1, sizeof *e);
+        if (e) {
+            e->hash = h;
+            e->building = true;
+            uint32_t b = (uint32_t)(h & (SPV_MEM_BUCKETS - 1));
+            e->next = spv_buckets[b];
+            spv_buckets[b] = e;
+        }
+    }
+    pthread_mutex_unlock(&spv_mu);
+
+    uint32_t *out = cache_load(h, nwords);
+    if (!out) {
+        out = spv_compile_uncached(src, stage, name, nwords);
+        if (out) cache_store(h, out, *nwords);
+    }
+
+    if (e) {
+        pthread_mutex_lock(&spv_mu);
+        e->building = false;
+        if (!out) {
+            e->failed = true;
+        } else if (!e->words && *nwords && spv_mem_bytes + (*nwords) * 4 <= SPV_MEM_MAX_BYTES) {
+            e->words = malloc((*nwords) * 4);
+            if (e->words) {
+                memcpy(e->words, out, (*nwords) * 4);
+                e->nwords = *nwords;
+                spv_mem_bytes += (*nwords) * 4;
+            }
+        }
+        pthread_cond_broadcast(&spv_cv);
+        pthread_mutex_unlock(&spv_mu);
+    }
     return out;
 }
 

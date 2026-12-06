@@ -467,21 +467,15 @@ static void tab_display(bool in_game) {
         if (!in_game || g_za_frame_hook) {  // (g_game_is_la stays 1 until the boot: no help on the start screen)
             int fr = g_settings.fps60 ? 1 : 0;
             // (Pokémon Legends: Arceus at 60: runtime/hle/framepace.c rt_pla_is_60fps - the systems that count frames)
-            const char *rates[] = {TR("30 fps (Switch, recommended)", "30 fps (Switch, recomendado)"),
-                                   TR("60 fps (experimental)", "60 fps (experimental)")};
+            const char *rates[] = {TR("30 fps (Switch)", "30 fps (Switch)"),
+                                   TR("60 fps", "60 fps")};
             if (opt_choice(TR("Frame rate", "Taxa de quadros"), &fr, rates, 2, 0,
-                           TR("30 fps: as on the Switch - everything runs at its intended speed. Recommended.\n"
-                              "60 fps (EXPERIMENTAL): smoother camera and movement, but parts of Pokémon Legends: Arceus "
-                              "count frames instead of time and run twice as fast at 60: thrown food disappears before wild "
-                              "Pokémon can eat it, menus, dialogue and some effects are faster. These are known, long-standing "
-                              "limits of the game at 60 fps (no 60 fps patch for it has fixed them), not new bugs. Switch to "
-                              "30 fps to feed Pokémon. Frame generation (Advanced Video) can show 60 on top of 30 fps.",
-                              "30 fps: como no Switch - tudo roda na velocidade certa. Recomendado.\n"
-                              "60 fps (EXPERIMENTAL): câmera e movimento mais fluidos, mas partes do Pokémon Legends: Arceus "
-                              "contam quadros em vez de tempo e ficam duas vezes mais rápidas a 60: a comida jogada some antes "
-                              "de os Pokémon selvagens comerem, menus, diálogos e alguns efeitos ficam acelerados. São limites "
-                              "conhecidos e antigos do jogo a 60 fps (nenhum patch de 60 fps resolveu), não bugs novos. Volte "
-                              "para 30 fps para alimentar Pokémon. A geração de quadros (Vídeo Avançado) mostra 60 sobre 30 fps.")))
+                           TR("30 fps: original Switch cadence.\n"
+                              "60 fps: smooth 60 fps camera, movement, battles, and physics scaled via delta time. "
+                              "Frame generation (Advanced Video) can show 120 on top of 60 fps.",
+                              "30 fps: cadência original do Switch.\n"
+                              "60 fps: câmera, movimento, batalhas e física a 60 fps com delta time. "
+                              "A geração de quadros (Vídeo Avançado) pode mostrar 120 sobre 60 fps.")))
                 g_settings.fps60 = fr == 1;
             bool fall = !g_settings.fps60_lock;
             ImGui::BeginDisabled(!g_settings.fps60);
@@ -622,26 +616,56 @@ static void tab_display(bool in_game) {
         if (opt_choice(TR("Internal resolution", "Resolução interna"), &ri, res, NRES, rdef, d, false))
             g_settings.res_mode = res_mode[ri], g_settings.res_auto = false;
     }
-#ifndef __APPLE__
-    {   // Move-effect & shader precompilation (runtime/nvn/shader_prep.c shader_prep_boot): applies from next start
-        int sc = g_settings.gpu_compat[GPU_SHADER_PREP] == GPU_OFF ? 1 : 0;
-        const char *sc_modes[] = {
-            TR("Precompile before play (Recommended)", "Pré-compilar antes de jogar (Recomendado)"),
-            TR("On-demand during gameplay (Weak GPUs)", "Sob demanda durante o jogo (GPUs fracas)")
-        };
-        if (opt_choice(TR("Move effects & shaders", "Efeitos de golpes e shaders"), &sc, sc_modes, 2, 0,
-                       TR("Precompile before play (Recommended): compiles Pokémon move effects and game shaders once before "
-                          "gameplay starts so battles and exploration stay smooth without shader-compile stutters.\n"
-                          "On-demand (Weak GPUs): skips upfront compilation for faster launch and compiles shaders as they appear. "
-                          "Applies from the next start.",
-                          "Pré-compilar antes de jogar (Recomendado): compila efeitos de golpes e shaders antes de começar "
-                          "para batalhas e exploração sem engasgos.\n"
-                          "Sob demanda (GPUs fracas): pula a compilação inicial e compila conforme aparecem no jogo. "
-                          "Vale a partir do próximo início.")))
-            g_settings.gpu_compat[GPU_SHADER_PREP] = (sc == 1) ? GPU_OFF : GPU_AUTO;
-    }
-#endif
     opt_end();
+}
+
+static void draw_opt_draw_distance(void) {
+    static int last_custom = DRAW_DISTANCE_HIGH;
+    if (g_settings.draw_distance >= DRAW_DISTANCE_LOW && g_settings.draw_distance <= DRAW_DISTANCE_ULTRA)
+        last_custom = g_settings.draw_distance;
+    int mode = g_settings.draw_distance == DRAW_DISTANCE_DYN_HIGH ? 0
+             : g_settings.draw_distance == DRAW_DISTANCE_DYN_ULTRA ? 1 : 2;
+    const char *modes[] = {
+        TR("Dynamic (up to 2.5x)", "Dinâmica (até 2,5x)"),
+        TR("Dynamic (up to 4x)", "Dinâmica (até 4x)"),
+        TR("Custom (Fixed)", "Personalizada (Fixa)")
+    };
+    char desc[768];
+    const char *base_desc = TR("Dynamic: automatically adjusts draw distance between -25% and 2.5x or 4x based on performance to help maintain target FPS in busy areas.\n"
+                               "Custom (Fixed): keeps a single fixed draw distance preset.",
+                               "Dinâmica: ajusta automaticamente a distância de visão entre -25% e 2,5x ou 4x conforme o desempenho para manter o FPS em áreas pesadas.\n"
+                               "Personalizada (Fixa): mantém uma predefinição fixa.");
+    if (mode != 2) {
+        int eff = pla_draw_distance_effective();
+        snprintf(desc, sizeof desc, "%s\n\n%s: %s.", base_desc,
+                 TR("Active tier right now", "Nível ativo agora"),
+                 g_draw_distances[eff >= 0 && eff < N_DRAW_DISTANCES ? eff : DRAW_DISTANCE_HIGH]);
+    } else {
+        snprintf(desc, sizeof desc, "%s", base_desc);
+    }
+    if (opt_choice(TR("Draw distance", "Distância de visão"), &mode, modes, 3, 0, desc)) {
+        g_settings.draw_distance = mode == 0 ? DRAW_DISTANCE_DYN_HIGH : mode == 1 ? DRAW_DISTANCE_DYN_ULTRA : last_custom;
+        settings_save();
+        pla_draw_distance_apply_live();
+    }
+    int custom_idx = last_custom;
+    const char *presets[] = {
+        TR("Low (-25%)", "Baixa (-25%)"),
+        TR("Standard (1x - Switch)", "Padrão (1x - Switch)"),
+        TR("High (2.5x)", "Alta (2,5x)"),
+        TR("Ultra (4x - Maximum)", "Ultra (4x - Máxima)")
+    };
+    if (mode != 2) opt_disable_next();
+    if (opt_choice(TR("Custom preset", "Predefinição fixa"), &custom_idx, presets, 4, DRAW_DISTANCE_HIGH,
+                   TR("Fixed draw distance used when Custom mode is selected.",
+                      "Distância fixa usada quando o modo Personalizada está selecionado."))) {
+        last_custom = custom_idx;
+        if (mode == 2) {
+            g_settings.draw_distance = custom_idx;
+            settings_save();
+            pla_draw_distance_apply_live();
+        }
+    }
 }
 
 static void tab_video_advanced(bool in_game) {
@@ -778,19 +802,7 @@ static void tab_video_advanced(bool in_game) {
             settings_save();
         }
     }
-    {
-        const char *dd_names[] = {
-            TR("Standard (1x - Switch)", "Padrão (1x - Switch)"),
-            TR("High (2.5x - Recommended)", "Alta (2.5x - Recomendada)"),
-            TR("Ultra (4x - Maximum)", "Ultra (4x - Máxima)")
-        };
-        if (opt_choice(TR("Draw distance", "Distância de visão"), &g_settings.draw_distance, dd_names, N_DRAW_DISTANCES, DRAW_DISTANCE_HIGH,
-                       TR("Expands render distance for wild Pokémon, NPCs, and trees across Hisui in native C code without pop-in. Takes effect immediately.",
-                          "Amplia a distância de renderização de Pokémon selvagens, NPCs e árvores em Hisui nativamente em código C sem pop-in. Aplica imediatamente."))) {
-            settings_save();
-            pla_draw_distance_apply_live();
-        }
-    }
+    draw_opt_draw_distance();
     {
         if (opt_int(TR("Field of view (FOV)", "Campo de visão (FOV)"), &g_settings.fov, 45, 90, 5, 60, "%d°",
                     TR("Adjusts the 3D camera field of view. Lower values zoom in, higher values zoom out for a wider panoramic perspective of Hisui. Default is 60°.",
@@ -895,13 +907,15 @@ static void tab_video_advanced(bool in_game) {
             {"Early texture uploads", "Envio antecipado de texturas"},
             {"Prepare shaders at start", "Preparar shaders no início"},
             {"Page tracking outside the window", "Rastreio de páginas fora da janela"}};
-        for (int i = 0; i < GPU_COMPAT_N; i++)
+        for (int i = 0; i < GPU_COMPAT_N; i++) {
+            if (i == GPU_SHADER_PREP) continue;
             opt_choice(TR(what[i][0], what[i][1]), &g_settings.gpu_compat[i], aoo, 3, GPU_AUTO,
                        TR("For crashes with a graphics driver error (\"Your graphics driver crashed\", a GPU page fault): "
                           "turn these off one at a time. Auto: what works on your GPU (some are off on AMD GPUs). Applies from the next start.",
                           "Para travamentos com erro do driver de vídeo (\"Your graphics driver crashed\", falha de página "
                           "da GPU): desligue um de cada vez. Auto: o que funciona na sua GPU (alguns ficam desligados em GPUs AMD). "
                           "Vale a partir do próximo início."));
+        }
     }
 #endif
 
@@ -1063,19 +1077,7 @@ static void tab_game(void) {
                   "Mostra \"Jogando PokeLA-Victor\" no seu perfil do Discord enquanto o jogo roda (o Discord precisa estar "
                   "aberto). Ligar de novo vale a partir da próxima vez que abrir o jogo."));
     opt_section(TR("Draw Distance & Hisui World", "Distância de Visão e Mundo de Hisui"));
-    {
-        const char *dd_names[] = {
-            TR("Standard (1x - Switch)", "Padrão (1x - Switch)"),
-            TR("High (2.5x - Recommended)", "Alta (2.5x - Recomendada)"),
-            TR("Ultra (4x - Maximum)", "Ultra (4x - Máxima)")
-        };
-        if (opt_choice(TR("Draw distance", "Distância de visão"), &g_settings.draw_distance, dd_names, N_DRAW_DISTANCES, DRAW_DISTANCE_HIGH,
-                       TR("Expands render distance for wild Pokémon, NPCs, and trees across Hisui in native C code without pop-in. Takes effect immediately.",
-                          "Amplia a distância de renderização de Pokémon selvagens, NPCs e árvores em Hisui nativamente em código C sem pop-in. Aplica imediatamente."))) {
-            settings_save();
-            pla_draw_distance_apply_live();
-        }
-    }
+    draw_opt_draw_distance();
     {
         if (opt_int(TR("Field of view (FOV)", "Campo de visão (FOV)"), &g_settings.fov, 45, 90, 5, 60, "%d°",
                     TR("Adjusts the 3D camera field of view. Lower values zoom in, higher values zoom out for a wider panoramic perspective of Hisui. Default is 60°.",
