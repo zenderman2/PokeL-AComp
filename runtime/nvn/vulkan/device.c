@@ -756,7 +756,16 @@ static void create_device(void) {
     // 26.10.1 the same card loses the device with it, entering the world ("read invalid 0xbeefdeadc000", #39, #54 -
     // isolated: alone of the features tried, it crashed when turned back on) and v0.1.9 in a battle. F1 >
     // Compatibility; LARECOMP_VK_ROBUST2=0/1.
-    bool x_rb2 = gpu_feature_on(GPU_ROBUST2, "LARECOMP_VK_ROBUST2") && has_ext(ep, ne, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
+    // The extension under either name: VK_KHR_robustness2 is its promotion (same feature structure and values), and a
+    // driver may list only that one - with Mesa 26.3's RADV LARECOMP_VK_ROBUST2=1 still logged "no" (issue #37).
+    // rb2_why: what the log line says when it stays off.
+    bool rb2_want = gpu_feature_on(GPU_ROBUST2, "LARECOMP_VK_ROBUST2");
+    const char *rb2_name = has_ext(ep, ne, "VK_KHR_robustness2") ? "VK_KHR_robustness2"
+                         : has_ext(ep, ne, VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) ? VK_EXT_ROBUSTNESS_2_EXTENSION_NAME : NULL;
+    bool x_rb2 = rb2_want && rb2_name;
+    const char *rb2_why = !rb2_want ? "off (this GPU's default, F1 > Compatibility or LARECOMP_VK_ROBUST2=1: on)"
+                        : !rb2_name ? "not offered by this driver (no VK_KHR_robustness2 / VK_EXT_ROBUSTNESS_2)"
+                                    : "the driver lacks robustBufferAccess / robustBufferAccess2 / robustImageAccess2";
     // Whether the window really shows the frames presented (present_watch). LARECOMP_NO_PRESENT_WATCH=1: not checked
     bool x_pw = !ENV("LARECOMP_NO_PRESENT_WATCH") && has_ext(ep, ne, VK_KHR_PRESENT_ID_EXTENSION_NAME) &&
                 has_ext(ep, ne, VK_KHR_PRESENT_WAIT_EXTENSION_NAME);
@@ -789,7 +798,7 @@ static void create_device(void) {
 #endif
     vkGetPhysicalDeviceFeatures2(g_vk.phys, &have);
     x_rb2 = x_rb2 && have.features.robustBufferAccess && have_rb2.robustBufferAccess2 && have_rb2.robustImageAccess2;
-    if (x_rb2) ext[n_ext++] = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+    if (x_rb2) ext[n_ext++] = rb2_name;
     x_pw = x_pw && have_pid.presentId && have_pw.presentWait;
     if (x_pw) ext[n_ext++] = VK_KHR_PRESENT_ID_EXTENSION_NAME, ext[n_ext++] = VK_KHR_PRESENT_WAIT_EXTENSION_NAME;
     if (!have12.shaderOutputLayer) LOG("[vk] warning: no shaderOutputLayer (vertex shaders choosing the render target layer)\n");
@@ -1016,7 +1025,7 @@ static void create_device(void) {
         LOG("[vk] vertex input: %s\n", g_vk.vids ? "dynamic (VK_EXT_vertex_input_dynamic_state)" :
             "in each pipeline (vkCmdSetVertexInputEXT missing)");
     }
-    LOG("[vk] robust buffer / image access 2: %s\n", x_rb2 ? "yes" : "no");
+    LOG("[vk] robust buffer / image access 2: %s%s%s\n", x_rb2 ? "yes (" : "no: ", x_rb2 ? rb2_name : rb2_why, x_rb2 ? ")" : "");
     g_present_wait = x_pw ? (PFN_vkWaitForPresentKHR)vkGetDeviceProcAddr(g_vk.dev, "vkWaitForPresentKHR") : NULL;
     LOG("[vk] present watch: %s\n", g_present_wait ? "yes" : "no (no VK_KHR_present_wait)");
 

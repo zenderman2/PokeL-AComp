@@ -148,9 +148,29 @@ static const GameLibTables *open_lib(const char *path, const char *want) {
                 DeleteFileA(alias);
         }
     }
+    // A full path: with LOAD_WITH_ALTERED_SEARCH_PATH a relative one is undefined, and Windows took "extracted\..."
+    // from the program's folder instead of the data folder (with an older extracted/ next to the program: the other
+    // copy was loaded and refused as another version).
+    char full[MAX_PATH];
+    DWORD fl = GetFullPathNameA(path, sizeof full, full, NULL);
+    if (fl > 0 && fl < sizeof full) path = full;
     HMODULE h = LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!h) h = LoadLibraryA(path);
-    if (!h) { snprintf(g_error, sizeof g_error, "can't load %s (error %lu)", path, GetLastError()); return NULL; }
+    if (!h) {
+        DWORD err = GetLastError();
+        // 193 (ERROR_BAD_EXE_FORMAT): the file isn't a whole DLL - a compile cut short, a full disk, an antivirus that
+        // emptied it (issue #56: every start ended here). Its .id goes, so the start screen compiles the game code again
+        // instead of trying the same damaged file each time.
+        if (err == ERROR_BAD_EXE_FORMAT) {
+            char idp[MAX_PATH + 8];
+            snprintf(idp, sizeof idp, "%s.id", path);
+            DeleteFileA(idp);
+            snprintf(g_error, sizeof g_error, "%s is damaged (Windows error 193): the game code will be compiled again "
+                     "on the next start (if it happens again, add the PokeLA-Victor folder to your antivirus exclusions "
+                     "and check the free disk space)", path);
+        } else snprintf(g_error, sizeof g_error, "can't load %s (error %lu)", path, err);
+        return NULL;
+    }
     GameLibEntry entry = (GameLibEntry)(void *)GetProcAddress(h, GAMELIB_ENTRY);
 #else
     void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);

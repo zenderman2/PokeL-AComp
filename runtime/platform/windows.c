@@ -1258,12 +1258,18 @@ void plat_proc_kill(PlatProc p) {
     free(child);
 }
 
+// The whole exit code of the last child plat_proc_wait saw end on this thread: the return value caps it at 255, and a
+// crash's NTSTATUS (0xC0000005, 0xC0000135...) is what says why a helper died with nothing in its log (issue #45).
+static __thread unsigned long g_last_exit_code;
+unsigned long plat_proc_last_exit_code(void) { return g_last_exit_code; }
+
 int plat_proc_wait(PlatProc p, bool block) {
     WinProcess *child = (WinProcess *)p;
     DWORD w = WaitForSingleObject(child->process, block ? INFINITE : 0);
     if (w == WAIT_TIMEOUT) return -1;
     DWORD code = 255;
     if (w == WAIT_OBJECT_0) GetExitCodeProcess(child->process, &code);
+    g_last_exit_code = code;
     CloseHandle(child->process);
     if (child->job) CloseHandle(child->job);
     free(child);

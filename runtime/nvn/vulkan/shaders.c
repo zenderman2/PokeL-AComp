@@ -43,7 +43,7 @@ static uint32_t *cache_load(uint64_t h, size_t *nwords) {
     return d;
 }
 
-static void cache_store(uint64_t h, const uint32_t *spv, size_t nwords) {
+static void cache_store_sync(uint64_t h, const uint32_t *spv, size_t nwords) {
     static int made;
     if (!made) { made = 1; mkdir("cache", 0755); mkdir("cache/spirv", 0755); }
     char path[64], tmp[80];
@@ -54,6 +54,99 @@ static void cache_store(uint64_t h, const uint32_t *spv, size_t nwords) {
     bool ok = fwrite(spv, 4, nwords, f) == nwords;
     fclose(f);
     if (!ok || rename(tmp, path) != 0) remove(tmp);  // (another thread may have stored it first)
+}
+
+typedef struct SpvWriteJob {
+    uint64_t hash;
+    uint32_t *words;
+    size_t nwords;
+    struct SpvWriteJob *next;
+} SpvWriteJob;
+static SpvWriteJob *spv_w_head, *spv_w_tail;
+static size_t spv_w_bytes;
+static bool spv_w_stopping, spv_w_busy;
+static pthread_mutex_t spv_w_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t spv_w_cv = PTHREAD_COND_INITIALIZER;
+static pthread_cond_t spv_w_idle = PTHREAD_COND_INITIALIZER;
+
+static void *cache_store_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&spv_w_mu);
+        while (!spv_w_head && !spv_w_stopping) {
+            pthread_cond_broadcast(&spv_w_idle);
+            pthread_cond_wait(&spv_w_cv, &spv_w_mu);
+        }
+        SpvWriteJob *j = spv_w_head;
+        if (!j && spv_w_stopping) {
+            pthread_cond_broadcast(&spv_w_idle);
+            pthread_mutex_unlock(&spv_w_mu);
+            break;
+        }
+        spv_w_head = j->next;
+        if (!spv_w_head) spv_w_tail = NULL;
+        spv_w_bytes -= j->nwords * 4;
+        spv_w_busy = true;
+        pthread_mutex_unlock(&spv_w_mu);
+        cache_store_sync(j->hash, j->words, j->nwords);
+        free(j->words);
+        free(j);
+        pthread_mutex_lock(&spv_w_mu);
+        spv_w_busy = false;
+        pthread_mutex_unlock(&spv_w_mu);
+    }
+    return NULL;
+}
+
+static void cache_store_flush(void) {
+    pthread_mutex_lock(&spv_w_mu);
+    spv_w_stopping = true;
+    pthread_cond_broadcast(&spv_w_cv);
+    while (spv_w_head || spv_w_busy) pthread_cond_wait(&spv_w_idle, &spv_w_mu);
+    pthread_mutex_unlock(&spv_w_mu);
+}
+
+static void cache_store(uint64_t h, const uint32_t *spv, size_t nwords) {
+    size_t bytes = nwords * 4;
+    SpvWriteJob *j = malloc(sizeof *j);
+    uint32_t *copy = j ? malloc(bytes) : NULL;
+    if (!j || !copy) {
+        free(copy);
+        free(j);
+        cache_store_sync(h, spv, nwords);
+        return;
+    }
+    memcpy(copy, spv, bytes);
+    j->hash = h;
+    j->words = copy;
+    j->nwords = nwords;
+    j->next = NULL;
+    pthread_mutex_lock(&spv_w_mu);
+    static bool started;
+    if (!started) {
+        started = true;
+        pthread_t th;
+        if (!pthread_create(&th, NULL, cache_store_worker, NULL)) {
+            pthread_detach(th);
+            atexit(cache_store_flush);
+        } else {
+            spv_w_stopping = true;
+        }
+    }
+    // Cap queued async writes (64 MB) or flush synchronously if shutting down.
+    if (spv_w_stopping || spv_w_bytes + bytes > (64ull << 20)) {
+        pthread_mutex_unlock(&spv_w_mu);
+        cache_store_sync(h, copy, nwords);
+        free(copy);
+        free(j);
+        return;
+    }
+    if (spv_w_tail) spv_w_tail->next = j;
+    else spv_w_head = j;
+    spv_w_tail = j;
+    spv_w_bytes += bytes;
+    pthread_cond_signal(&spv_w_cv);
+    pthread_mutex_unlock(&spv_w_mu);
 }
 
 // Vertex shaders: every float add/sub/mul/div/fma gets NoContraction, so no compiler fuses or splits them. Depth

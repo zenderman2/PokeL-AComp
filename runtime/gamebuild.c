@@ -187,9 +187,28 @@ typedef struct {
     char log[1100], out[1100];
     PlatProc p;
     int exit;                // -1 while running
+    bool retried, retry_wait;  // (Windows: ran again once, alone, after ending with nothing written - #45)
+    int idx;                 // its place in gens[] (base address, --hle)
     int files;               // chunk files written so far (complete)
     unsigned long long ci, n;  // functions written / all
 } Gen;
+// One module's generator run (gamebuild_run: every module at once, and a retry alone)
+static PlatProc gen_spawn(const Tools *tl, Gen *g, const char *base, const char *game_dir, const char *main_input) {
+    char nso[1100];
+    snprintf(nso, sizeof nso, "%s" SEP "exefs" SEP "%s", game_dir, g->name);
+    if (!strcmp(g->name, "main")) snprintf(nso, sizeof nso, "%s", main_input);  // (with the code cheats, above)
+    Args a = {0};
+    add(&a, tl->gen);
+    if (tl->gen_script[0]) add(&a, tl->gen_script);
+    add(&a, g->name);
+    add(&a, nso);
+    add(&a, base);
+    add(&a, g->out);
+    if (g->idx == 1) { add(&a, "--hle"); add(&a, tl->hle); }
+    PlatProc p = spawn(a.v, g->log);
+    args_free(&a);
+    return p;
+}
 
 // ------------------------------------------------------------------ the live build log (the launcher's "Show log")
 // The last lines of what the build is doing - the generator's progress, each file compiled and how long it took, the
@@ -312,6 +331,30 @@ static void helper_failed(const char *what, int r, const char *log, char *why, s
 #endif
     if (!last[0]) {
         snprintf(how, sizeof how, "exit status %d", r);
+#ifdef _WIN32
+        {   // the whole code (plat_proc_wait caps it at 255): a crash's NTSTATUS says what killed it
+            unsigned long code = plat_proc_last_exit_code();
+            const char *meaning = code == 0xC0000005ul ? "access violation"
+                                : code == 0xC0000017ul || code == 0xC000012Dul ? "out of memory (commit limit: page file)"
+                                : code == 0xC0000135ul ? "a DLL it needs is missing"
+                                : code == 0xC0000142ul ? "it couldn't start (DLL initialisation failed)"
+                                : code == 0xC0000409ul ? "stack buffer overrun / fail-fast"
+                                : code == 0xC00000FDul ? "stack overflow"
+                                : code == 0xC0000022ul ? "access denied"
+                                : code == 0xC000013Aul ? "ended by Ctrl+C / closing"
+                                : code == 255 ? "ended with 255 (killed, or an error before it could write)" : "";
+            snprintf(how, sizeof how, "exit code 0x%08lX%s%s", code, meaning[0] ? ": " : "", meaning);
+        }
+        // The generator (a PyInstaller program) ending at once with nothing written: it never got to run - most
+        // often an antivirus blocking lasgen\lasgen.exe or its _internal files (issue #45: 3 s, exit 255, empty log).
+        // Said to the player (gamebuild_killed: the start screen shows why).
+        if (!strncmp(what, "generator", 9) && (r == 255 || r == -1)) {
+            snprintf(why, why_size, "The game code generator (lasgen\\lasgen.exe) stopped as soon as it started, which is "
+                     "usually an antivirus blocking it. Allow the PokeLA-Victor folder in your antivirus (or restore "
+                     "lasgen from its quarantine) and try again.");
+            g_killed = true;
+        }
+#endif
     }
     NOTE("%s failed: %s%s%s\n", what, how, how[0] && last[0] ? ": " : "", last);
 }
@@ -567,19 +610,8 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
             NOTE("reused generated %s: %d chunks\n", g->name, g->files);
             continue;
         }
-        char nso[1100];
-        snprintf(nso, sizeof nso, "%s" SEP "exefs" SEP "%s", game_dir, g->name);
-        if (!strcmp(g->name, "main")) snprintf(nso, sizeof nso, "%s", input_paths[0]);  // (with the code cheats, above)
-        Args a = {0};
-        add(&a, t.gen);
-        if (t.gen_script[0]) add(&a, t.gen_script);
-        add(&a, g->name);
-        add(&a, nso);
-        add(&a, base[i]);
-        add(&a, g->out);
-        if (i == 1) { add(&a, "--hle"); add(&a, t.hle); }
-        g->p = spawn(a.v, g->log);
-        args_free(&a);
+        g->idx = i;
+        g->p = gen_spawn(&t, g, base[i], game_dir, input_paths[0]);
         if (!g->p) { snprintf(why, why_size, "the game code builder didn't start"); ok = false; }
     }
 
@@ -605,12 +637,41 @@ bool gamebuild_run(const char *game_dir, const GameBuildOpts *o, char *why, size
         unsigned long long written = 0;
         for (int i = 0; i < nmods; i++) {
             Gen *g = &gens[i];
-            if (g->exit < 0) {
+            if (g->retry_wait) {  // (the retry below: once the other modules' generators are done, alone)
+                bool others = false;
+                for (int k = 0; k < nmods; k++) others |= k != i && gens[k].exit < 0 && !gens[k].retry_wait;
+                if (!others) {
+                    g->retry_wait = false;
+                    NOTE("generator (%s): running it again, alone\n", g->name);
+                    g->p = gen_spawn(&t, g, base[i], game_dir, input_paths[0]);
+                    if (!g->p) { snprintf(why, why_size, "the game code builder didn't start"); ok = false; g->exit = 255; }
+                }
+            } else if (g->exit < 0) {
                 read_gen_log(g);
                 int r = finished(g->p);
                 if (r >= 0) {
                     g->exit = r;
                     read_gen_log(g);
+                    struct stat ls;
+                    // Windows: ended at once with nothing written (#45: exit 255, an empty log - an antivirus scan of a
+                    // new program, or four generators at once on a PC short of memory): once more, alone, before
+                    // failing the build. The first run's ending is logged.
+                    bool silent = r != 0 && !g->files && (stat(g->log, &ls) != 0 || ls.st_size == 0);
+#ifndef _WIN32
+                    silent = false;
+#endif
+                    if (silent && !g->retried) {
+                        char what[64], w2[512] = "";
+                        snprintf(what, sizeof what, "generator (%s)", g->name);
+                        bool killed = g_killed;  // (not the build's end yet: the retry decides)
+                        helper_failed(what, r, g->log, w2, sizeof w2);
+                        g_killed = killed;
+                        g->retried = g->retry_wait = true;
+                        g->exit = -1;
+                        g->p = 0;
+                        gens_done = false;
+                        continue;
+                    }
                     if (r != 0) {
                         char what[64];
                         snprintf(what, sizeof what, "generator (%s)", g->name);

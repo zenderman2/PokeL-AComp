@@ -31,8 +31,11 @@ bool gpu_feature_on(int feature, const char *env) {
     int cs = feature >= 0 && feature < GPU_COMPAT_N ? g_settings.gpu_compat[feature] : GPU_AUTO;
     if (cs != GPU_AUTO) return cs == GPU_ON;
     // Auto: on for all GPUs (including precompiling PLA move effects & shaders at boot), except robust access 2 on AMD
-    // GPUs where RX 9070 XT driver 26.10.1 lost the device entering the world (#39).
-    return !(g_gpu_vendor == 0x1002 && feature == GPU_ROBUST2);
+    // Windows GPUs where RX 9070 XT driver 26.10.1 lost the device entering the world (#39). Linux RADV needs it (#37).
+#ifdef _WIN32
+    if (g_gpu_vendor == 0x1002 && feature == GPU_ROBUST2) return false;
+#endif
+    return true;
 }
 
 Settings g_settings = {
