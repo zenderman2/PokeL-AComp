@@ -1026,6 +1026,7 @@ typedef struct {
 static Unpack *up_q;
 static size_t up_n, up_cap;
 static uint64_t up_bytes;
+static bool up_has_astc;
 static pthread_mutex_t up_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t up_go = PTHREAD_COND_INITIALIZER, up_done = PTHREAD_COND_INITIALIZER;
 static _Atomic size_t up_next;
@@ -1038,10 +1039,10 @@ static int unpack_threads(void) {
     if (n < 0) {
         const char *e = ENV("LARECOMP_TEX_UNPACK_THREADS");
         int cores = plat_cpu_count() > 0 ? plat_cpu_count() : SDL_GetNumLogicalCPUCores();
-        int max_t = cores > 2 ? cores - 2 : cores;
-        if (max_t > 16) max_t = 16;
-        if (max_t < 2) max_t = cores >= 2 ? 2 : 1;
-        n = e ? atoi(e) : max_t;
+        int max_t = cores >= 16 ? 6 : (cores >= 8 ? 4 : 3);
+        int def = cores / 2 < max_t ? cores / 2 : max_t;
+        if (def < 1) def = 1;
+        n = e ? atoi(e) : def;
         if (n < 0) n = 0;
         LOG("[tex] texture unpack pool: %d worker threads (%d logical CPU threads detected)\n", n, cores);
     }
@@ -1086,7 +1087,8 @@ static void *unpack_helper(void *arg) {
 void vk_tex_unpack_finish(void) {
     if (!up_n) return;
     int n = unpack_threads();
-    if ((up_bytes < (512u << 10) && up_n < 4) || up_n < 2 || n < 2) {  // (a tiny single item: not worth waking workers)
+    bool bulk = up_bytes >= (2u << 20) || (up_has_astc && up_bytes >= (512u << 10));
+    if (!bulk || up_n < 2 || n < 2) {  // small effect/UI texture bursts unpack inline without worker contention
         for (size_t i = 0; i < up_n; i++) unpack_one(&up_q[i]);
     } else {
         static bool started;
@@ -1106,7 +1108,7 @@ void vk_tex_unpack_finish(void) {
         up_total = 0;
         pthread_mutex_unlock(&up_lock);
     }
-    up_n = 0, up_bytes = 0;
+    up_n = 0, up_bytes = 0, up_has_astc = false;
 }
 
 uint64_t prof_tex_checks, prof_tex_samples, prof_tex_full, prof_tex_full_bytes, prof_tex_dyn, prof_tex_watch_skips;
@@ -1231,6 +1233,7 @@ static void upload_texture(NvnTexture *t, TexBackend *b) {
                     if (up_n == up_cap) up_q = realloc(up_q, sizeof *up_q * (up_cap = up_cap ? up_cap * 2 : 256));
                     up_q[up_n++] = u;
                     up_bytes += (uint64_t)l.w * l.h * 4;
+                    up_has_astc = true;
                 } else {
                     uint8_t *blocks = malloc((uint64_t)l.wb * l.hb * 16);
                     if (blocks) {

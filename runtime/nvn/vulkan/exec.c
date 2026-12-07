@@ -983,6 +983,7 @@ static _Atomic uint64_t worker_t0[MAX_WORKERS + 1], translator_t0;  // (+1: the 
 static _Atomic int nworkers;
 static _Atomic uint64_t builds_done;  // (shaders / pipelines built, all session: renderer_shader_builds)
 static _Atomic int prep_pending;
+static int live_active, live_cap = 4;  // (jobs_lock: cap concurrent live compiles so game/render/driver threads keep headroom)
 // Shader work for runtime/hle/framepace.c (seconds spent building shaders don't count against 60 fps): the builds
 // done so far, top bit set while one is being built
 uint64_t renderer_shader_builds(void) {
@@ -994,24 +995,45 @@ uint64_t renderer_shader_builds(void) {
 
 static __thread int t_worker = -1;   // (this thread's worker slot; -1: not a worker. vk_compile_abandon)
 static __thread bool t_prep_job;     // (a shader preparation job: counted in prep_pending)
+static __thread bool t_live_job;     // (a live gameplay job counted in live_active)
 static __thread _Atomic int *t_build_state;  // (the Pipe being built: its state)
 static __thread int t_build_slot;
 static void *worker(void *a) {
     int me = (int)(intptr_t)a;
     t_worker = me;
-    bool cur_bg = false;
     for (;;) {
         pthread_mutex_lock(&jobs_lock);
-        while (!jobs_head) pthread_cond_wait(&jobs_cond, &jobs_lock);
-        Job *j = jobs_head;
-        jobs_head = j->next;
-        if (!jobs_head) jobs_tail = NULL;
-        bool want_bg = (j->state != NULL && atomic_load(&prep_pending) == 0);
+        Job *j = NULL;
+        for (;;) {
+            bool prep = atomic_load(&prep_pending) > 0;
+            Job *prev = NULL;
+            for (Job *cur = jobs_head; cur; prev = cur, cur = cur->next) {
+                if (cur->state == NULL || prep || live_active < live_cap) {
+                    if (prev) prev->next = cur->next;
+                    else jobs_head = cur->next;
+                    if (jobs_tail == cur) jobs_tail = prev;
+                    j = cur;
+                    break;
+                }
+            }
+            if (j) break;
+            pthread_cond_wait(&jobs_cond, &jobs_lock);
+        }
+        bool counted_live = (j->state != NULL);
+        if (counted_live) live_active++;
         pthread_mutex_unlock(&jobs_lock);
-        if (want_bg != cur_bg) { plat_thread_background(want_bg); cur_bg = want_bg; }
+        // Keep normal thread priority so workers holding Vulkan pipeline-cache / allocator locks never invert priority.
+        t_live_job = counted_live;
         atomic_store(&worker_t0[me], SDL_GetTicksNS());
         j->fn(j->arg);
         atomic_store(&worker_t0[me], 0);
+        if (t_live_job) {
+            t_live_job = false;
+            pthread_mutex_lock(&jobs_lock);
+            if (live_active > 0) live_active--;
+            pthread_cond_broadcast(&jobs_cond);
+            pthread_mutex_unlock(&jobs_lock);
+        }
         free(j);
     }
     return NULL;
@@ -1061,21 +1083,28 @@ static void run_translate(void (*fn)(void *), void *arg, _Atomic int *state) {
 
 static void run_job(void (*fn)(void *), void *arg, _Atomic int *state) {
     if (sync_shaders()) { fn(arg); return; }
-    static bool started;
-    if (!started) {
-        started = true;
-        // Use nearly all available cores (workers drop to background priority during live gameplay so frame threads never starve)
-        int n = plat_cpu_count();  // (the process's affinity mask: a process held to a few cores, few workers)
-        if (n <= 0) n = SDL_GetNumLogicalCPUCores();
-        if (n > 4) n -= 1;
-        if (n < 4) n = 4;
-        if (n > MAX_WORKERS) n = MAX_WORKERS;
-        nworkers = n;
-        for (int i = 0; i < n; i++) { pthread_t t; pthread_create(&t, NULL, worker, (void *)(intptr_t)i); }
-    }
     Job *j = malloc(sizeof *j);
     j->fn = fn; j->arg = arg; j->state = state; j->next = NULL;
     pthread_mutex_lock(&jobs_lock);
+    static bool started;
+    if (!started) {
+        started = true;
+        // Boot prep can use most cores; live gameplay compiles are concurrency-capped cleanly in worker().
+        int cores = plat_cpu_count();  // (the process's affinity mask: a process held to a few cores, few workers)
+        if (cores <= 0) cores = SDL_GetNumLogicalCPUCores();
+        int n = cores;
+        if (n > 8) n -= 2;
+        else if (n > 4) n -= 1;
+        if (n < 4) n = 4;
+        if (n > MAX_WORKERS) n = MAX_WORKERS;
+        nworkers = n;
+        const char *lw = ENV("LARECOMP_VK_LIVE_WORKERS");
+        int cap = lw && atoi(lw) > 0 ? atoi(lw) : (cores >= 16 ? 5 : (cores >= 12 ? 4 : (cores >= 8 ? 3 : 2)));
+        if (cap > n) cap = n;
+        if (cap < 1) cap = 1;
+        live_cap = cap;
+        for (int i = 0; i < n; i++) { pthread_t t; pthread_create(&t, NULL, worker, (void *)(intptr_t)i); }
+    }
     if (jobs_tail) jobs_tail->next = j; else jobs_head = j;
     jobs_tail = j;
     pthread_cond_signal(&jobs_cond);
@@ -3029,6 +3058,13 @@ bool vk_compile_abandon(void) {
     atomic_fetch_add(&builds_done, 1);
     atomic_store(t_build_state, 2);
     if (t_prep_job) prep_pending--;
+    if (t_live_job) {
+        t_live_job = false;
+        pthread_mutex_lock(&jobs_lock);
+        if (live_active > 0) live_active--;
+        pthread_cond_broadcast(&jobs_cond);
+        pthread_mutex_unlock(&jobs_lock);
+    }
     atomic_store(&worker_t0[t_worker], 0);
     pthread_t t;
     if (t_worker < MAX_WORKERS) pthread_create(&t, NULL, worker, (void *)(intptr_t)t_worker);  // (an urgent build's: none)
@@ -7173,7 +7209,9 @@ static bool wait_built(_Atomic int *state, const CmdRec *r, bool indexed, bool p
     static int wait_all = -1;  // LARECOMP_VK_WAIT_ALL_SMALL=1: every draw of up to 6 vertices waits, as before
     if (wait_all < 0) wait_all = ENV("LARECOMP_VK_WAIT_ALL_SMALL") != NULL;
     bool present_pass = st.rt.ncolor && st.rt.color[0] && renderer_texture_presented(st.rt.color[0]);
-    if (r->x[2] > 6 || (!wait_all && (blended() || scene_quad(r) || !present_pass))) return wait_scene(state);
+    uint64_t inst = r->x[indexed ? 6 : 4];
+    bool alpha_tested = st.color_state[2] >= 1 && st.color_state[2] <= 7;
+    if (r->x[2] > 6 || (!wait_all && (inst > 1 || alpha_tested || blended() || scene_quad(r) || !present_pass))) return wait_scene(state);
     static _Atomic int *gave_up[64];
     static int ngave_up;
     for (int i = 0; i < ngave_up; i++) if (gave_up[i] == state) return false;
