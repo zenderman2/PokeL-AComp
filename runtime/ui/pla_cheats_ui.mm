@@ -39,19 +39,19 @@ extern "C" void pla_cheats_draw(float scale) {
     opt_begin("##placheats", scale);
     opt_section(UI_TR("Experimental", "Experimental"));
     opt_button(UI_TR("About cheats", "Sobre os cheats"),
-               UI_TR("Cheats are experimental (new in 0.27). A cheat can break your save or crash the game: back up your "
+               UI_TR("Cheats are experimental. A cheat can break your save or crash the game: back up your "
                      "save (save/backups keeps the last 10) and turn cheats off before reporting a bug.",
-                     "Os cheats são experimentais (novos na 0.27). Um cheat pode estragar o save ou travar o jogo: faça backup "
+                     "Os cheats são experimentais. Um cheat pode estragar o save ou travar o jogo: faça backup "
                      "do save (save/backups guarda os 10 últimos) e desligue os cheats antes de reportar um bug."));
     int n = pla_cheats_count();
     if (!n) {
         opt_section(UI_TR("No cheats found", "Nenhum cheat encontrado"));
         opt_button(UI_TR("How to add cheats", "Como adicionar cheats"),
                    UI_TR("Put an Atmosphere cheat file for version 1.1.1 (AEE8F150DDA1B5A8.txt), or the whole atmosphere "
-                         "folder, inside the \"cheats\" folder next to PokeL-ARecomp.exe, then open this tab again after "
+                         "folder, inside the \"cheats\" folder next to PokeLA-Victor.exe, then open this tab again after "
                          "restarting the game.",
                          "Coloque um arquivo de cheats do Atmosphere da versão 1.1.1 (AEE8F150DDA1B5A8.txt), ou a pasta "
-                         "atmosphere inteira, dentro da pasta \"cheats\" ao lado do PokeL-ARecomp.exe, e abra esta aba de "
+                         "atmosphere inteira, dentro da pasta \"cheats\" ao lado do PokeLA-Victor.exe, e abra esta aba de "
                          "novo depois de reiniciar o jogo."));
         opt_end();
         return;
@@ -82,8 +82,8 @@ extern "C" void pla_cheats_draw(float scale) {
             snprintf(label, sizeof label, "%s##c%d", pla_cheats_name(i), i);
             bool on = pla_cheats_on(i), bad = pla_cheats_is_bad(i);
             if (bad) {
-                opt_button(label, UI_TR("This cheat uses instructions PokeL-ARecomp's cheat engine doesn't run yet.",
-                                        "Este cheat usa instruções que o motor de cheats do PokeL-ARecomp ainda não roda."));
+                opt_button(label, UI_TR("This cheat uses instructions PokeLA-Victor's cheat engine doesn't run yet.",
+                                        "Este cheat usa instruções que o motor de cheats do PokeLA-Victor ainda não roda."));
                 continue;
             }
             const char *desc = pass == 0

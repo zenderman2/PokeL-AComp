@@ -1536,7 +1536,11 @@ static int screen_watch(void *arg) {
         SDL_Delay(1000);
         void *hwnd = SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, NULL);
         uint32_t scr = 0, img = atomic_load(&g_img_changes);
-        if (!test && !plat_window_screen_hash(hwnd, &scr)) { have = false, stale = 0; continue; }
+        if (!test && (g_present_wait || (SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN) ||
+                      !plat_window_screen_hash(hwnd, &scr))) {
+            have = false, stale = 0;
+            continue;
+        }
         stale = have && scr == last_scr && img - last_img >= 5 ? stale + 1 : 0;  // (the game's image moving meanwhile)
         have = true, last_scr = scr, last_img = img;
         if (stale >= 3) { atomic_store(&g_screen_stale, true); stale = 0; }

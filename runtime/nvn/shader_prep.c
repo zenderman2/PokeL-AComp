@@ -801,12 +801,9 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
     if (!idx_n) {
         idx_dir(romfs, 0);
         idx_romfs(progress);
-        static const char *const nsos[] = {"main", "sdk", "subsdk0", "subsdk1"};
-        for (size_t i = 0; i < sizeof nsos / sizeof nsos[0]; i++) {
-            char nso_path[1100];  // (<game files>/exefs/<module>, next to romfs/)
-            snprintf(nso_path, sizeof nso_path, "%s/../exefs/%s", romfs, nsos[i]);
-            idx_nso(nso_path);
-        }
+        char main_nso[1100];  // (<game files>/exefs/main, next to romfs/)
+        snprintf(main_nso, sizeof main_nso, "%s/../exefs/main", romfs);
+        idx_nso(main_nso);
         idx_store(SHADER_CODE_FILE);
     }
     if ((!list || !*list) && (!seen || !*seen) && !idx_pn) {
@@ -839,7 +836,7 @@ static bool prep_run_locked(const char *romfs, void (*progress)(int done, int to
         shader_seen_prep_done(game, keep);
         free(keep);
     }
-    bool prep_rom_pairs = !custom_list && !(getenv("LARECOMP_SHADER_NO_PLA_ROM") && atoi(getenv("LARECOMP_SHADER_NO_PLA_ROM")));
+    bool prep_rom_pairs = !custom_list && (getenv("LARECOMP_SHADER_PLA_ROM") && atoi(getenv("LARECOMP_SHADER_PLA_ROM")));
     int total = base_total + (prep_rom_pairs ? (int)idx_pn : 0);
     FILE **files = calloc((size_t)idx_nfiles + 1, sizeof *files);
     PrepPair *ptab = NULL;

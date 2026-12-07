@@ -826,33 +826,9 @@ static void *mem_find(const void *buf, size_t blen, const void *pat, size_t plen
     return NULL;
 }
 
-static pthread_mutex_t dd_lock = PTHREAD_MUTEX_INITIALIZER;
-static int g_dyn_dd_tier = -1;
-static int g_dyn_dd_mode = -1;
-
-static int dd_max_tier_for_mode(int mode) {
-    if (mode == DRAW_DISTANCE_DYN_ULTRA) return DRAW_DISTANCE_ULTRA;
-    if (mode == DRAW_DISTANCE_DYN_HIGH) return DRAW_DISTANCE_HIGH;
-    if (mode >= DRAW_DISTANCE_LOW && mode <= DRAW_DISTANCE_ULTRA) return mode;
-    return DRAW_DISTANCE_HIGH;
-}
-
-int pla_draw_distance_effective(void) {
-    int mode = g_settings.draw_distance;
-    if (mode != DRAW_DISTANCE_DYN_HIGH && mode != DRAW_DISTANCE_DYN_ULTRA)
-        return (mode >= DRAW_DISTANCE_LOW && mode <= DRAW_DISTANCE_ULTRA) ? mode : DRAW_DISTANCE_HIGH;
-    pthread_mutex_lock(&dd_lock);
-    if (g_dyn_dd_mode != mode || g_dyn_dd_tier < DRAW_DISTANCE_LOW || g_dyn_dd_tier > dd_max_tier_for_mode(mode)) {
-        g_dyn_dd_mode = mode;
-        g_dyn_dd_tier = dd_max_tier_for_mode(mode);
-    }
-    int tier = g_dyn_dd_tier;
-    pthread_mutex_unlock(&dd_lock);
-    return tier;
-}
-
 static void pla_draw_distance_values(const char **poke_rad, const char **npc_rad, const char **tree_vis) {
-    int tier = pla_draw_distance_effective();
+    int tier = (g_settings.draw_distance >= DRAW_DISTANCE_LOW && g_settings.draw_distance <= DRAW_DISTANCE_ULTRA)
+                   ? g_settings.draw_distance : DRAW_DISTANCE_HIGH;
     switch (tier) {
     case DRAW_DISTANCE_LOW:
         *poke_rad = "30";  *npc_rad = "41";  *tree_vis = "150"; break;  // ~25% below Switch native
@@ -999,7 +975,7 @@ static void dd_write_hits(const char *poke_rad, const char *npc_rad, const char 
     *out_patched = patched;
 }
 
-static void pla_draw_distance_apply_internal(bool log_update) {
+void pla_draw_distance_apply_live(void) {
     if (g_settings.draw_distance < 0 || g_settings.draw_distance >= N_DRAW_DISTANCES) return;
 
     const char *poke_rad, *npc_rad, *tree_vis;
@@ -1063,77 +1039,9 @@ static void pla_draw_distance_apply_internal(bool log_update) {
         if (ndd_hits > 0) dd_write_hits(poke_rad, npc_rad, tree_vis, len_poke, len_npc, len_tree, &patched);
     }
 
-    if (log_update) {
-        g_field_cfg_patched_log = false;
-        LOG("[draw-distance] live update: %s -> %s (NPC/Poke: %s/%s, Tree: %s, instances: %d)\n",
-            g_draw_distances[g_settings.draw_distance], g_draw_distances[pla_draw_distance_effective()],
-            npc_rad, poke_rad, tree_vis, patched);
-    }
-}
-
-void pla_draw_distance_apply_live(void) {
-    pthread_mutex_lock(&dd_lock);
-    g_dyn_dd_mode = g_settings.draw_distance;
-    g_dyn_dd_tier = dd_max_tier_for_mode(g_settings.draw_distance);
-    pthread_mutex_unlock(&dd_lock);
-    pla_draw_distance_apply_internal(true);
-}
-
-void pla_draw_distance_tick(uint64_t now_ns) {
-    extern int g_game_is_la;
-    if (g_game_is_la) return;
-    int mode = g_settings.draw_distance;
-    if (mode != DRAW_DISTANCE_DYN_HIGH && mode != DRAW_DISTANCE_DYN_ULTRA) return;
-
-    static uint64_t win_t0;
-    static uint32_t frames;
-    static int bad_sec, good_sec, last_mode = -1;
-    if (last_mode != mode) {
-        last_mode = mode;
-        win_t0 = now_ns;
-        frames = 0;
-        bad_sec = good_sec = 0;
-        return;
-    }
-    if (!win_t0) { win_t0 = now_ns; return; }
-    frames++;
-    uint64_t dt = now_ns - win_t0;
-    if (dt < 1000000000ull) return;
-    win_t0 = now_ns;
-    uint32_t f = frames;
-    frames = 0;
-    if (dt > 3000000000ull) { bad_sec = good_sec = 0; return; }  // ignore long load/prep stalls
-
-    extern bool rt_pla_is_60fps(void);
-    double fps = (double)f * 1e9 / (double)dt;
-    double target = rt_pla_is_60fps() ? 60.0 : 30.0;
-    int max_tier = dd_max_tier_for_mode(mode);
-
-    int next_tier = -1;
-    pthread_mutex_lock(&dd_lock);
-    if (g_dyn_dd_mode != mode || g_dyn_dd_tier < DRAW_DISTANCE_LOW || g_dyn_dd_tier > max_tier) {
-        g_dyn_dd_mode = mode;
-        g_dyn_dd_tier = max_tier;
-    }
-    int cur = g_dyn_dd_tier;
-    if (fps < target * 0.90) {
-        good_sec = 0;
-        if (++bad_sec >= 2 && cur > DRAW_DISTANCE_LOW) {
-            next_tier = g_dyn_dd_tier = cur - 1;
-            bad_sec = 0;
-        }
-    } else if (fps >= target * 0.97) {
-        bad_sec = 0;
-        if (++good_sec >= 6 && cur < max_tier) {
-            next_tier = g_dyn_dd_tier = cur + 1;
-            good_sec = 0;
-        }
-    } else {
-        bad_sec = good_sec = 0;
-    }
-    pthread_mutex_unlock(&dd_lock);
-
-    if (next_tier >= 0) pla_draw_distance_apply_internal(true);
+    g_field_cfg_patched_log = false;
+    LOG("[draw-distance] live update: %s (NPC/Poke: %s/%s, Tree: %s, instances: %d)\n",
+        g_draw_distances[g_settings.draw_distance], npc_rad, poke_rad, tree_vis, patched);
 }
 
 // Virtual RomFS image read: original bytes, with the patched file table and appended replacement files.

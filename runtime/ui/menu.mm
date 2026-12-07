@@ -473,10 +473,10 @@ static void tab_display(bool in_game) {
             if (opt_choice(TR("Frame rate", "Taxa de quadros"), &fr, rates, 2, 0,
                            TR("30 fps: original Switch cadence.\n"
                               "60 fps: smooth 60 fps camera, movement, battles, and physics scaled via delta time. "
-                              "Frame generation (Advanced Video) can show 120 on top of 60 fps.",
+                              "Frame generation can show 120 on top of 60 fps.",
                               "30 fps: cadência original do Switch.\n"
                               "60 fps: câmera, movimento, batalhas e física a 60 fps com delta time. "
-                              "A geração de quadros (Vídeo Avançado) pode mostrar 120 sobre 60 fps.")))
+                              "A geração de quadros pode mostrar 120 sobre 60 fps.")))
                 g_settings.fps60 = fr == 1;
             bool fall = !g_settings.fps60_lock;
             ImGui::BeginDisabled(!g_settings.fps60);
@@ -657,62 +657,7 @@ static void tab_display(bool in_game) {
         if (opt_choice(TR("Internal resolution", "Resolução interna"), &ri, res, NRES, rdef, d, false))
             g_settings.res_mode = res_mode[ri], g_settings.res_auto = false;
     }
-    opt_end();
-}
 
-static void draw_opt_draw_distance(void) {
-    static int last_custom = DRAW_DISTANCE_HIGH;
-    if (g_settings.draw_distance >= DRAW_DISTANCE_LOW && g_settings.draw_distance <= DRAW_DISTANCE_ULTRA)
-        last_custom = g_settings.draw_distance;
-    int mode = g_settings.draw_distance == DRAW_DISTANCE_DYN_HIGH ? 0
-             : g_settings.draw_distance == DRAW_DISTANCE_DYN_ULTRA ? 1 : 2;
-    const char *modes[] = {
-        TR("Dynamic (up to 2.5x)", "Dinâmica (até 2,5x)"),
-        TR("Dynamic (up to 4x)", "Dinâmica (até 4x)"),
-        TR("Custom (Fixed)", "Personalizada (Fixa)")
-    };
-    char desc[768];
-    const char *base_desc = TR("Dynamic: automatically adjusts draw distance between -25% and 2.5x or 4x based on performance to help maintain target FPS in busy areas.\n"
-                               "Custom (Fixed): keeps a single fixed draw distance preset.",
-                               "Dinâmica: ajusta automaticamente a distância de visão entre -25% e 2,5x ou 4x conforme o desempenho para manter o FPS em áreas pesadas.\n"
-                               "Personalizada (Fixa): mantém uma predefinição fixa.");
-    if (mode != 2) {
-        int eff = pla_draw_distance_effective();
-        snprintf(desc, sizeof desc, "%s\n\n%s: %s.", base_desc,
-                 TR("Active tier right now", "Nível ativo agora"),
-                 g_draw_distances[eff >= 0 && eff < N_DRAW_DISTANCES ? eff : DRAW_DISTANCE_HIGH]);
-    } else {
-        snprintf(desc, sizeof desc, "%s", base_desc);
-    }
-    if (opt_choice(TR("Draw distance", "Distância de visão"), &mode, modes, 3, 0, desc)) {
-        g_settings.draw_distance = mode == 0 ? DRAW_DISTANCE_DYN_HIGH : mode == 1 ? DRAW_DISTANCE_DYN_ULTRA : last_custom;
-        settings_save();
-        pla_draw_distance_apply_live();
-    }
-    int custom_idx = last_custom;
-    const char *presets[] = {
-        TR("Low (-25%)", "Baixa (-25%)"),
-        TR("Standard (1x - Switch)", "Padrão (1x - Switch)"),
-        TR("High (2.5x)", "Alta (2,5x)"),
-        TR("Ultra (4x - Maximum)", "Ultra (4x - Máxima)")
-    };
-    if (mode != 2) opt_disable_next();
-    if (opt_choice(TR("Custom preset", "Predefinição fixa"), &custom_idx, presets, 4, DRAW_DISTANCE_HIGH,
-                   TR("Fixed draw distance used when Custom mode is selected.",
-                      "Distância fixa usada quando o modo Personalizada está selecionado."))) {
-        last_custom = custom_idx;
-        if (mode == 2) {
-            g_settings.draw_distance = custom_idx;
-            settings_save();
-            pla_draw_distance_apply_live();
-        }
-    }
-}
-
-static void tab_video_advanced(bool in_game) {
-    float scale = ImGui::GetFontSize() / 34;
-    bool la = g_game_is_la && menu_la_tabs;
-    opt_begin("##video_adv", scale);
     opt_section(TR("Upscaling & Anti-Aliasing", "Upscaling e Anti-Aliasing"));
     {   // each OS's own upscaler next to bilinear (UPSCALE_SHARP: MetalFX on macOS, AMD FSR 1 / Intel XeSS on Windows)
 #ifdef __APPLE__
@@ -843,7 +788,22 @@ static void tab_video_advanced(bool in_game) {
             settings_save();
         }
     }
-    draw_opt_draw_distance();
+    {
+        const char *presets[] = {
+            TR("Low (-25%)", "Baixa (-25%)"),
+            TR("Standard (1x - Switch)", "Padrão (1x - Switch)"),
+            TR("High (2.5x)", "Alta (2,5x)"),
+            TR("Ultra (4x - Maximum)", "Ultra (4x - Máxima)")
+        };
+        if (g_settings.draw_distance < 0 || g_settings.draw_distance >= N_DRAW_DISTANCES)
+            g_settings.draw_distance = DRAW_DISTANCE_HIGH;
+        if (opt_choice(TR("Draw distance", "Distância de visão"), &g_settings.draw_distance, presets, N_DRAW_DISTANCES, DRAW_DISTANCE_HIGH,
+                       TR("Controls how far Pokémon, NPCs, and terrain trees are drawn across Hisui. Changes at once.",
+                          "Controla a distância de renderização de Pokémon, NPCs e árvores em Hisui. Muda na hora."))) {
+            settings_save();
+            pla_draw_distance_apply_live();
+        }
+    }
     {
         if (opt_int(TR("Field of view (FOV)", "Campo de visão (FOV)"), &g_settings.fov, 45, 90, 5, 60, "%d°",
                     TR("Adjusts the 3D camera field of view. Lower values zoom in, higher values zoom out for a wider panoramic perspective of Hisui. Default is 60°.",
@@ -926,15 +886,69 @@ static void tab_video_advanced(bool in_game) {
                        TR("AMD FSR in place of the game's own edge smoothing: it combines several frames, so fences, "
                           "railings, leaves and thin lines stay smooth and stop flickering as you move. FSR 3.1 keeps more "
                           "detail in motion and leaves fewer trails than FSR 2. Uses a little GPU time. With it on, "
-                          "Anti-aliasing (SMAA) above isn't needed. FSR 3.1 is experimental: new in 0.27, report anything odd.",
+                          "Anti-aliasing (SMAA) above isn't needed. FSR 3.1 is experimental: report anything odd.",
                           "AMD FSR no lugar da suavização de bordas do próprio jogo: ele combina vários quadros, então "
                           "grades, corrimões, folhas e linhas finas ficam lisos e param de tremular quando você anda. O FSR 3.1 "
                           "mantém mais detalhe em movimento e deixa menos rastro que o FSR 2. Usa um pouco da GPU. Com ele "
-                          "ligado, o Anti-aliasing (SMAA) acima não é necessário. O FSR 3.1 é experimental: novo na 0.27, reporte o "
+                          "ligado, o Anti-aliasing (SMAA) acima não é necessário. O FSR 3.1 é experimental: reporte o "
                           "que notar de estranho.")))
             g_settings.taa = (uint8_t)t;
     }
 #endif
+    if (!la) {
+        opt_section(TR("Language & System", "Idioma e Sistema"));
+        {   // what the game is told the console's language is: its text follows this (runtime/settings.c)
+            char autol[64];
+            snprintf(autol, sizeof autol, "Auto (%s)", settings_language_name());
+            const char *names[N_LANGUAGES];
+            names[0] = autol;
+            for (int i = 1; i < N_LANGUAGES; i++) names[i] = g_language_names[i];
+            opt_choice(TR("Game language", "Idioma do jogo"), &g_settings.language, names, N_LANGUAGES, LANG_AUTO,
+                       TR("The game's text language, as its own system setting. Applies when the game restarts: Quit > "
+                          "Start Screen, then Play. (A translation mod, like a PT-BR one, goes in Mods on the start screen.)",
+                          "O idioma dos textos do jogo, como a configuração do próprio sistema. Vale quando o jogo reinicia: "
+                          "Sair > Tela inicial, depois Jogar. (Um mod de tradução, como o PT-BR, vai em Mods na tela inicial.)"));
+        }
+        opt_toggle(TR("Discord status", "Status no Discord"), &g_settings.discord, true,
+                   TR("Shows \"Playing PokeLA-Victor\" on your Discord profile while the game runs (Discord must be open). "
+                      "Turning it on again takes effect at the next start.",
+                      "Mostra \"Jogando PokeLA-Victor\" no seu perfil do Discord enquanto o jogo roda (o Discord precisa estar "
+                      "aberto). Ligar de novo vale a partir da próxima vez que abrir o jogo."));
+        {
+            bool pt_active = false;
+            if (g_settings.mods_order[0]) {
+                const char *p = g_settings.mods_order;
+                while (*p) {
+                    const char *bar = strchr(p, '|');
+                    std::string n(p, bar ? (size_t)(bar - p) : strlen(p));
+                    std::string low = n;
+                    for (char &c : low) c = (char)tolower((unsigned char)c);
+                    if (!settings_list_has(g_settings.mods_off, n.c_str()) &&
+                        (low.find("tradu") != std::string::npos || low.find("pt-br") != std::string::npos ||
+                         low.find("ptbr") != std::string::npos || low.find("portugu") != std::string::npos)) {
+                        pt_active = true;
+                        break;
+                    }
+                    if (!bar) break;
+                    p = bar + 1;
+                }
+            }
+            if (pt_active) {
+                opt_button(TR("Portuguese Translation", "Tradução PT-BR"),
+                           TR("Active (RomFS LayeredFS · Priority #1). You can manage or disable mods on the start screen's Mods tab.",
+                              "Ativa (RomFS LayeredFS · Prioridade #1). Você pode gerenciar ou desativar mods na aba Mods da Tela Inicial."));
+            } else {
+                opt_button(TR("Active Mods", "Mods Ativos"),
+                           TR("No translation mod active. You can install and activate mods with 1 click on the start screen's Mods tab.",
+                              "Nenhum mod de tradução ativo no momento. Você pode instalar e ativar mods com 1 clique na aba Mods da Tela Inicial."));
+            }
+        }
+        opt_button(TR("Menu shortcuts", "Atalhos do menu"),
+                   TR("Open / close: F1, Esc, the controller's Home / Xbox / PlayStation button, or Back + Start.\n"
+                      "Change tabs: L / R (Q / E). Back: B (Esc).\nFullscreen: F11 or Alt+Enter.",
+                      "Abrir / fechar: F1, Esc, o botão Home / Xbox / PlayStation do controle, ou Back + Start.\n"
+                      "Trocar de aba: L / R (Q / E). Voltar: B (Esc).\nTela cheia: F11 ou Alt+Enter."));
+    }
 #ifndef __APPLE__
     {   // F1 > Rendering > Compatibility (settings.h GPU_*): GPU features some drivers fail with; from the next start
         opt_section(TR("Compatibility", "Compatibilidade"));
@@ -1096,73 +1110,7 @@ static void tab_quit(float scale, bool in_game) {
     opt_end();
 }
 
-// Pokémon Z-A's Game page: its text language, and how to reach this menu
-static void tab_game(void) {
-    opt_begin("##game", ImGui::GetFontSize() / 34);
-    opt_section(TR("Game", "Jogo"));  // (its button icons: the Controls tab, with the rest of the controller)
-    {   // what the game is told the console's language is: its text follows this (runtime/settings.c)
-        char autol[64];
-        snprintf(autol, sizeof autol, "Auto (%s)", settings_language_name());
-        const char *names[N_LANGUAGES];
-        names[0] = autol;
-        for (int i = 1; i < N_LANGUAGES; i++) names[i] = g_language_names[i];
-        opt_choice(TR("Game language", "Idioma do jogo"), &g_settings.language, names, N_LANGUAGES, LANG_AUTO,
-                   TR("The game's text language, as its own system setting. Applies when the game restarts: Quit > "
-                      "Start Screen, then Play. (A translation mod, like a PT-BR one, goes in Mods on the start screen.)",
-                      "O idioma dos textos do jogo, como a configuração do próprio sistema. Vale quando o jogo reinicia: "
-                      "Sair > Tela inicial, depois Jogar. (Um mod de tradução, como o PT-BR, vai em Mods na tela inicial.)"));
-    }
-    opt_toggle(TR("Discord status", "Status no Discord"), &g_settings.discord, true,
-               TR("Shows \"Playing PokeLA-Victor\" on your Discord profile while the game runs (Discord must be open). "
-                  "Turning it on again takes effect at the next start.",
-                  "Mostra \"Jogando PokeLA-Victor\" no seu perfil do Discord enquanto o jogo roda (o Discord precisa estar "
-                  "aberto). Ligar de novo vale a partir da próxima vez que abrir o jogo."));
-    opt_section(TR("Hisui World", "Mundo de Hisui"));
-    {
-        if (opt_int(TR("Field of view (FOV)", "Campo de visão (FOV)"), &g_settings.fov, 45, 90, 5, 60, "%d°",
-                    TR("Adjusts the 3D camera field of view. Lower values zoom in, higher values zoom out for a wider panoramic perspective of Hisui. Default is 60°.",
-                       "Ajusta o campo de visão da câmera 3D. Valores menores aproximam e valores maiores afastam a visão, proporcionando uma perspectiva panorâmica ampla de Hisui. O padrão é 60°."))) {
-            settings_save();
-        }
-    }
-    opt_section(TR("Active Mods & Translations", "Mods Ativos e Traduções"));
-    {
-        bool pt_active = false;
-        if (g_settings.mods_order[0]) {
-            const char *p = g_settings.mods_order;
-            while (*p) {
-                const char *bar = strchr(p, '|');
-                std::string n(p, bar ? (size_t)(bar - p) : strlen(p));
-                std::string low = n;
-                for (char &c : low) c = (char)tolower((unsigned char)c);
-                if (!settings_list_has(g_settings.mods_off, n.c_str()) &&
-                    (low.find("tradu") != std::string::npos || low.find("pt-br") != std::string::npos ||
-                     low.find("ptbr") != std::string::npos || low.find("portugu") != std::string::npos)) {
-                    pt_active = true;
-                    break;
-                }
-                if (!bar) break;
-                p = bar + 1;
-            }
-        }
-        if (pt_active) {
-            opt_button(TR("Portuguese Translation", "Tradução PT-BR"),
-                       TR("Active (RomFS LayeredFS · Priority #1). You can manage or disable mods on the start screen's Mods tab.",
-                          "Ativa (RomFS LayeredFS · Prioridade #1). Você pode gerenciar ou desativar mods na aba Mods da Tela Inicial."));
-        } else {
-            opt_button(TR("Active Mods", "Mods Ativos"),
-                       TR("No translation mod active. You can install and activate mods with 1 click on the start screen's Mods tab.",
-                          "Nenhum mod de tradução ativo no momento. Você pode instalar e ativar mods com 1 clique na aba Mods da Tela Inicial."));
-        }
-    }
-    opt_section(TR("This menu", "Este menu"));
-    opt_button(TR("Shortcuts", "Atalhos"),
-               TR("Open / close: F1, Esc, the controller's Home / Xbox / PlayStation button, or Back + Start.\n"
-                  "Change tabs: L / R (Q / E). Back: B (Esc).\nFullscreen: F11 or Alt+Enter.",
-                  "Abrir / fechar: F1, Esc, o botão Home / Xbox / PlayStation do controle, ou Back + Start.\n"
-                  "Trocar de aba: L / R (Q / E). Voltar: B (Esc).\nTela cheia: F11 ou Alt+Enter."));
-    opt_end();
-}
+// End of tab_display (Video + Language & System merged)
 
 extern "C" bool inventory_overlay_wanted(void);
 extern "C" bool tracker_overlay_wanted(void);
@@ -1329,15 +1277,15 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
     struct Tab { const char *name; int id; bool on; };
     Tab tabs[16];
     int ntabs = 0;
-    // Pokémon Z-A (ZA Recomp's start screen, or the game loaded): Controls, Video, Advanced Video, Audio, Game, Quit. Link's Awakening
+    // Pokémon Legends: Arceus (PokeLA-Victor): Controls, Video (with Advanced Video + Language & System), Audio, Cheats, Quit. Link's Awakening
     // keeps its own set (randomizer, cheats, warp, save editor...). (ids stay: test hooks)
     menu_la_tabs = in_game && g_game_is_la;
     if (prelaunch) tabs[ntabs++] = {TR("Files", "Arquivos"), -1, true};
     if (!menu_la_tabs) {
-        const char *names[] = {TR("Controls", "Controles"), TR("Video", "Vídeo"), TR("Advanced Video", "Vídeo Avançado"),
-                               TR("Audio", "Áudio"), TR("Game", "Jogo"), "Cheats", TR("Quit", "Sair")};
-        static const int ids[] = {8, 0, 11, 1, 10, 12, 9};  // (12: Cheats - pla_cheats_draw, ui/pla_cheats_ui.mm)
-        for (int i = 0; i < 7; i++)
+        const char *names[] = {TR("Controls", "Controles"), TR("Video", "Vídeo"),
+                               TR("Audio", "Áudio"), "Cheats", TR("Quit", "Sair")};
+        static const int ids[] = {8, 0, 1, 12, 9};  // (12: Cheats - pla_cheats_draw, ui/pla_cheats_ui.mm)
+        for (int i = 0; i < 5; i++)
             if (ids[i] != 9 || !prelaunch) tabs[ntabs++] = {names[i], ids[i], true};
     } else {
         static const char *names[] = {"Video", "Audio", "Save Editor", "Randomizer", "Warp", "Cheats", "Gameplay",
@@ -1449,7 +1397,6 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                 switch (t.id) {
                 case -1: prelaunch(scale); break;
                 case 0: tab_display(in_game); break;
-                case 11: tab_video_advanced(in_game); break;
                 case 1: tab_audio(); break;
                 case 2:
                     if (game_in_play()) save_editor_draw(scale);
@@ -1462,7 +1409,6 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
                 case 7: tab_cosmetics(); break;
                 case 8: controls_tab_draw(scale); break;
                 case 9: tab_quit(scale, in_game); break;
-                case 10: tab_game(); break;
                 case 12: pla_cheats_draw(scale); break;
                 }
                 static const char *scroll_test = getenv("LARECOMP_MENU_SCROLL");  // test hook: page scroll, 0..1
@@ -1819,23 +1765,36 @@ void menu_render(void *cmd, uint32_t target_w, uint32_t target_h) {
         ImGui::PushFont(g_menu_font);
         // header as on the start screen's Settings: the title, and a close X in the corner (B / Esc too). ("Title
         // screen" - rt_request_reboot(RT_REBOOT_TITLE) - is to find a new home; user 2026-10-11.)
-        {   // PLA Recomp's mark (the golden Arceus ring with an A), then the title
+        {   // PokeLA-Victor's mark (Arceus Celestial Wheel with emerald jewels & divine core), then the title
             float u = ImGui::GetFontSize() * 1.15f / 30;
             ImVec2 o = ImGui::GetCursorScreenPos();
             o.y += ImGui::GetFontSize() * 0.35f;
             auto Q = [&](float x, float y) { return ImVec2(o.x + x * u, o.y + y * u); };
             ImDrawList *dl = ImGui::GetWindowDrawList();
-            dl->AddCircle(Q(15, 15), 13 * u, IM_COL32(242, 181, 68, 255), 32, 2 * u);
-            dl->AddLine(Q(15, 2), Q(15, 28), IM_COL32(242, 181, 68, 255), 1.5f * u);
-            dl->AddLine(Q(2, 15), Q(28, 15), IM_COL32(242, 181, 68, 255), 1.5f * u);
-            ImVec2 a_pts[] = {Q(9.5f, 22), Q(15, 8), Q(20.5f, 22)};
-            dl->AddPolyline(a_pts, 3, IM_COL32(238, 243, 246, 255), 0, 2.2f * u);
-            dl->AddLine(Q(11.5f, 17), Q(18.5f, 17), IM_COL32(238, 243, 246, 255), 2.0f * u);
+            const ImU32 C_GOLD = IM_COL32(242, 181, 68, 255), C_GOLD_HI = IM_COL32(255, 215, 122, 255);
+            const ImU32 C_EMERALD = IM_COL32(52, 211, 153, 255);
+            dl->AddCircle(Q(15, 15), 13.5f * u, IM_COL32(245, 158, 11, 70), 36, 3.2f * u);
+            dl->AddCircle(Q(15, 15), 12.0f * u, C_GOLD, 36, 2.2f * u);
+            dl->AddLine(Q(15, 1), Q(15, 29), C_GOLD, 2.0f * u);
+            dl->AddLine(Q(1, 15), Q(29, 15), C_GOLD, 2.0f * u);
+            ImVec2 wing_ne[] = {Q(15, 6), Q(21, 9), Q(24, 15)}, wing_se[] = {Q(24, 15), Q(21, 21), Q(15, 24)};
+            ImVec2 wing_sw[] = {Q(15, 24), Q(9, 21), Q(6, 15)}, wing_nw[] = {Q(6, 15), Q(9, 9), Q(15, 6)};
+            dl->AddPolyline(wing_ne, 3, C_GOLD_HI, 0, 1.8f * u);
+            dl->AddPolyline(wing_se, 3, C_GOLD_HI, 0, 1.8f * u);
+            dl->AddPolyline(wing_sw, 3, C_GOLD_HI, 0, 1.8f * u);
+            dl->AddPolyline(wing_nw, 3, C_GOLD_HI, 0, 1.8f * u);
+            dl->AddCircleFilled(Q(15, 3.5f), 2.2f * u, C_EMERALD, 16);
+            dl->AddCircleFilled(Q(15, 26.5f), 2.2f * u, C_EMERALD, 16);
+            dl->AddCircleFilled(Q(3.5f, 15), 2.2f * u, C_EMERALD, 16);
+            dl->AddCircleFilled(Q(26.5f, 15), 2.2f * u, C_EMERALD, 16);
+            dl->AddCircleFilled(Q(15, 15), 4.2f * u, C_GOLD, 24);
+            dl->AddCircleFilled(Q(15, 15), 2.5f * u, IM_COL32(15, 23, 42, 255), 16);
+            dl->AddCircleFilled(Q(15, 15), 1.6f * u, IM_COL32(103, 232, 249, 255), 12);
             ImGui::Dummy(ImVec2(32 * u, 1));
             ImGui::SameLine();
         }
         ImGui::PushFont(g_font_big);
-        ImGui::TextColored(ImVec4(0.95f, 0.71f, 0.27f, 1), "%s", TR("Settings", "Configurações"));
+        ImGui::TextColored(ImVec4(0.95f, 0.71f, 0.27f, 1), "%s", TR("PokeLA-Victor Settings", "PokeLA-Victor · Configurações"));
         ImGui::PopFont();
         {
             float bx = 44 * scale;

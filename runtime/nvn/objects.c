@@ -1043,7 +1043,6 @@ NVN(nvnQueuePresentTexture) {
         present_pace(w->interval);
         backend_present(HOST(NvnTexture, w->textures[i]));
         if (i < 8) w->present_seq[i] = renderer_fence_seq();  // (the submission just presented)
-        pla_draw_distance_tick(plat_now_ns());
     }
 }
 
