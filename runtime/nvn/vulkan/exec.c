@@ -3562,9 +3562,10 @@ enum { RS_PROBE, RS_COPY, RS_PLACE };
 typedef struct { uint64_t addr, size, copy, pristine, hash, frame, gpu_seq; uint32_t gen, level, wgen; uint8_t mode; bool cs_bound, draw_bound; } RangeState;  // (wgen: watch_check; pristine: rs_copy_make)
 static RangeState rs_tab[512];
 static uint64_t rs_store_frame[512];  // (watch: the frame of the previous CPU write seen on a range's own pages)
-static int nrs;
-static int snap_state = -1;        // -1 not decided (the heap not set up yet), 0 off, 1 on
-static uint64_t snap_base;         // heap offset of the ring (on)
+static int nrs, nrs_cs_copy;
+static _Atomic int snap_state = -1;  // -1 not decided (the heap / physical window not set up yet), 0 off, 1 on
+static pthread_mutex_t snap_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t snap_base;         // offset from snap_win_base() of the ring (on)
 static uint64_t snap_off;          // used bytes of the current half
 static int snap_half;              // the half being filled
 static uint64_t snap_half_seq[2];  // the submission pending when each half was last left (its copies may be in use until then)
@@ -3573,6 +3574,13 @@ static uint32_t rs_level_gen = 1;
 static Range sb_eff[6][16];        // the current draw's / dispatch's storage table with the copies' addresses (snap_apply)
 static bool sb_eff_on;
 static inline const Range *sbufs(int stage) { return sb_eff_on ? sb_eff[stage] : st.sbuf[stage]; }
+static inline uint64_t snap_win_base(void) { return gwin()->phys ? gwin_base : HEAP_BASE; }
+static void rs_sync_cs_copy(void) {
+    int c = 0;
+    for (int i = 0; i < nrs; i++)
+        if (rs_tab[i].cs_bound && rs_tab[i].mode == RS_COPY && rs_tab[i].copy) c++;
+    nrs_cs_copy = c;
+}
 
 static uint64_t range_hash(uint64_t addr, uint64_t size) {
     const uint64_t *w = (const uint64_t *)(uintptr_t)addr;
@@ -3581,35 +3589,58 @@ static uint64_t range_hash(uint64_t addr, uint64_t size) {
     return h;
 }
 static void snap_ring_import_tail(void);  // (with the lazy chunks below)
-// Decided once the game's heap is set up (SetHeapSize), which is before anything is drawn: the ring follows the heap.
+// Decided once the game's heap (SetHeapSize) or physical window (MapPhysicalMemory) is set up: the ring follows it.
 static bool snap_on(void) {
-    if (snap_state >= 0) return snap_state;
-    uint64_t heap = kernel_heap_size();
-    if (!heap) return false;  // (not decided yet)
-    const char *e = getenv("LARECOMP_OVERLAP_SNAP");
-    snap_state = (!e || atoi(e) != 0) && overlap_on();
-    if (snap_state) {
-        snap_base = (heap + 0xFFFF) & ~0xFFFFull;  // (minImportedHostPointerAlignment: 64 KB at most)
-        if (snap_base + SNAP_RING > HEAP_MAX) {
-            snap_state = 0;
-            LOG("[vk] storage snapshots off: the game's heap fills the range\n");
-        } else {
-            plat_commit(HEAP_BASE + snap_base, SNAP_RING);  // (Windows: backed before the import pins it)
-            LOG("[vk] storage buffers the CPU rewrites: copies at %llx (%llu MB ring after the game's heap)\n",
-                (unsigned long long)(HEAP_BASE + snap_base), (unsigned long long)(SNAP_RING >> 20));
-            snap_ring_import_tail();  // (lazy chunks: one imported short of the ring already is imported again over it)
-        }
+    int s = atomic_load_explicit(&snap_state, memory_order_acquire);
+    if (s >= 0) return s != 0;
+    pthread_mutex_lock(&snap_lock);
+    s = atomic_load_explicit(&snap_state, memory_order_relaxed);
+    if (s < 0) {
+        bool phys = gwin()->phys;
+        uint64_t heap = kernel_heap_size();
+        if (phys || heap) {
+            const char *e = getenv("LARECOMP_OVERLAP_SNAP");
+            int on = (!e || atoi(e) != 0) && overlap_on();
+            if (on) {
+                if (phys) {
+                    if (!gwin_max || gwin_base + gwin_max + SNAP_RING > GUEST_HI ||
+                        kernel_guest_mapped(gwin_base + gwin_max, SNAP_RING)) {
+                        on = 0;
+                        LOG("[vk] storage snapshots off: no space after the physical window\n");
+                    } else {
+                        snap_base = gwin_max;
+                        plat_commit(gwin_base + snap_base, SNAP_RING);
+                        LOG("[vk] storage buffers the CPU rewrites: copies at %llx (%llu MB ring after the physical window)\n",
+                            (unsigned long long)(gwin_base + snap_base), (unsigned long long)(SNAP_RING >> 20));
+                    }
+                } else {
+                    snap_base = (heap + 0xFFFF) & ~0xFFFFull;  // (minImportedHostPointerAlignment: 64 KB at most)
+                    if (snap_base + SNAP_RING > HEAP_MAX) {
+                        on = 0;
+                        LOG("[vk] storage snapshots off: the game's heap fills the range\n");
+                    } else {
+                        plat_commit(HEAP_BASE + snap_base, SNAP_RING);  // (Windows: backed before the import pins it)
+                        LOG("[vk] storage buffers the CPU rewrites: copies at %llx (%llu MB ring after the game's heap)\n",
+                            (unsigned long long)(HEAP_BASE + snap_base), (unsigned long long)(SNAP_RING >> 20));
+                    }
+                }
+            }
+            atomic_store_explicit(&snap_state, on, memory_order_release);
+            if (on && !phys) snap_ring_import_tail();  // (lazy chunks: one imported short of the ring already is imported again over it)
+            s = on;
+        } else s = 0;
     }
-    return snap_state;
+    pthread_mutex_unlock(&snap_lock);
+    return s != 0;
 }
-static uint64_t snap_ring_end(void) { return snap_on() ? snap_base + SNAP_RING : 0; }  // (heap offset; 0: no ring)
+static uint64_t snap_ring_end(void) { return snap_on() ? snap_base + SNAP_RING : 0; }  // (window offset; 0: no ring)
 static void snap_reset(void) {  // (vk_exec_reset: a reboot - the heap is set up again, its pages replaced)
-    snap_state = -1;
+    atomic_store_explicit(&snap_state, -1, memory_order_release);
     snap_base = snap_off = 0;
     snap_half = 0;
     snap_half_seq[0] = snap_half_seq[1] = 0;
     snap_gen++;
-    nrs = 0;
+    nrs = nrs_cs_copy = 0;
     sb_eff_on = false;
 }
 static void rs_level_tick(void) {  // (a new level: every range is probed again on its next use)
@@ -3631,7 +3662,7 @@ static void rs_log(RangeState *e, const char *what, bool cs_slot, uint64_t f) { 
 // The offset in the current half where `need` bytes fit from `at` on, skipping live copies (with their pristine
 // images); ~0 when none
 static uint64_t rs_ring_fit(uint64_t at, uint64_t need) {
-    uint64_t half_lo = HEAP_BASE + snap_base + (uint64_t)snap_half * SNAP_HALF;
+    uint64_t half_lo = snap_win_base() + snap_base + (uint64_t)snap_half * SNAP_HALF;
     for (bool moved = true; moved && at + need <= SNAP_HALF;) {
         moved = false;
         for (int i = 0; i < nrs; i++) {
@@ -3666,7 +3697,7 @@ static uint64_t ring_take(uint64_t need) {
         }
     }
     snap_off = at + need;
-    return HEAP_BASE + snap_base + (uint64_t)snap_half * SNAP_HALF + at;
+    return snap_win_base() + snap_base + (uint64_t)snap_half * SNAP_HALF + at;
 }
 // A copy a compute dispatch binds carries the GPU's own writes into it (the exposure program 72a8da6000 keeps its
 // adaptation state in the 2040-byte exposure list it reads and writes; the lists' tile data beside it is the CPU's).
@@ -3707,13 +3738,19 @@ static uint64_t rs_copy_make(RangeState *e, uint64_t h) {
     e->hash = h, e->gen = snap_gen;
     stat_snap_bytes += e->size;
     stat_snap_copies++;
+    rs_sync_cs_copy();
     return e->copy;
 }
 static void rs_release_unused(uint64_t f) {  // (every 600 frames) copies of entries unbound for 10 s go back to the ring
     static uint64_t last;
     if (f - last < 600) return;
     last = f;
-    for (int i = 0; i < nrs; i++) if (rs_tab[i].copy && f - rs_tab[i].frame > 600) rs_tab[i].copy = rs_tab[i].pristine = 0;
+    bool changed = false;
+    for (int i = 0; i < nrs; i++) if (rs_tab[i].copy && f - rs_tab[i].frame > 600) {
+        rs_tab[i].copy = rs_tab[i].pristine = rs_tab[i].gpu_seq = 0;
+        changed = true;
+    }
+    if (changed) rs_sync_cs_copy();
 }
 // Write watch (compute-only ranges; renderer.m cf98fff / c3580a8). The CPU's rewrite of a range can't be seen in its
 // bytes (the light lists are rewritten with the same bytes while the view stands still, and the race is the GPU reading
@@ -3741,7 +3778,7 @@ static bool watch_on(void) {
         const char *e = getenv("LARECOMP_OVERLAP_WATCH");
         uint32_t g;
         on = !e || atoi(e) != 0;
-        if (on && pages_cpu_written(HEAP_BASE, 4096, 0, &g) < 0) {
+        if (on && pages_cpu_written(snap_win_base(), 4096, 0, &g) < 0) {
             on = 0;
             LOG("[vk] storage write watch off: no page write tracking%s (the hash probe instead)\n", heap_is_userptr() ? " over a userptr heap import" : "");
         } else LOG("[vk] storage write watch %s (compute-bound ranges copied once the OS's page write tracking sees a CPU write; no page protection)\n",
@@ -3778,16 +3815,18 @@ static int watch_check(RangeState *e) {
 
 // The address a binder of [addr, addr+size) uses: the original or its copy (cs_slot: bound by a compute dispatch)
 static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
-    if (!snap_on() || !addr || !size || addr < HEAP_BASE || addr - HEAP_BASE + size > snap_base) return addr;
+    uint64_t wbase = snap_win_base();
+    if (!snap_on() || !addr || !size || addr < wbase || addr - wbase + size > snap_base) return addr;
     if (size > SNAP_HALF / 2) {  // (the tile lists grow with the render resolution: ~1.2 MB at 7680x4320; a half holds two of these)
         static int logged;
         if (logged++ < 4) LOG("[vk] storage range %llx+%llu too large for a snapshot: read in place\n", (unsigned long long)addr, (unsigned long long)size);
         return addr;
     }
-    if (kernel_heap_size() > snap_base) {  // (the game grew its heap into the ring: off from now on)
+    if (!gwin()->phys && kernel_heap_size() > snap_base) {  // (the game grew its heap into the ring: off from now on)
         static bool logged;
         if (!logged) { logged = true; LOG("[vk] storage snapshots off: the game's heap grew into the ring\n"); }
-        snap_state = 0;
+        atomic_store_explicit(&snap_state, 0, memory_order_release);
+        nrs_cs_copy = 0;
         return addr;
     }
     extern int nvn_pool_flags_at(uint64_t addr);
@@ -3815,9 +3854,11 @@ static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
     uint64_t c;
     if (!e) {
         int k = nrs;
+        bool evicted_cs_copy = false;
         if (nrs == 512) {  // table full: the entry bound longest ago makes room (never the whole table at once)
             k = 0;
             for (int i = 1; i < nrs; i++) if (rs_tab[i].frame < rs_tab[k].frame) k = i;
+            evicted_cs_copy = rs_tab[k].cs_bound && rs_tab[k].mode == RS_COPY && rs_tab[k].copy;
             rs_log(&rs_tab[k], "evicted (table full, bound longest ago)", cs_slot, f);
         } else nrs++;
         e = &rs_tab[k];
@@ -3827,6 +3868,7 @@ static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
         e->cs_bound = cs_slot;
         if (!cs_slot) e->mode = RS_COPY, e->draw_bound = true;  // a draw's storage read: copied for good (see above)
         else if (watch_on()) {  // a compute-only range: in place; the first CPU write its pages' tracking shows makes it a copy
+            if (evicted_cs_copy) rs_sync_cs_copy();
             e->mode = RS_PLACE;
             watch_check(e);  // (from now: the look stamps its pages)
             rs_log(e, "new: in place, CPU writes tracked", cs_slot, f);
@@ -3838,12 +3880,14 @@ static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
         if (!c) {  // (no copy possible now: the entry is dropped - not probed yet - and the range is created again next time)
             rs_log(e, "no copy now (the ring's other half is still in flight): in place this once", cs_slot, f);
             if (k != --nrs) { rs_tab[k] = rs_tab[nrs]; rs_store_frame[k] = rs_store_frame[nrs]; }  // (an evicted slot: the last entry moves in)
+            rs_sync_cs_copy();
             return addr;
         }
         rs_log(e, cs_slot ? "new: probe" : "new: copy (a draw's storage read)", cs_slot, f);
         return c;
     }
-    if (cs_slot) e->cs_bound = true; else e->draw_bound = true;
+    if (cs_slot) { if (!e->cs_bound) { e->cs_bound = true; if (e->mode == RS_COPY) rs_sync_cs_copy(); } }
+    else e->draw_bound = true;
     if (e->frame == f) {  // (bound again this frame)
         if (e->mode == RS_PLACE && cs_slot) return addr;
         if (!cs_slot && e->mode != RS_COPY) {  // (a draw's storage read of a range probed / settled in place this frame: copied for good)
@@ -3893,7 +3937,7 @@ static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
         rs_log(e, "in place -> copy (changed later)", cs_slot, f);
         break;
     case RS_PROBE:  // the use after the probe: did the CPU touch the original meanwhile?
-        if (h == e->hash) { e->mode = RS_PLACE; e->copy = e->pristine = 0; rs_log(e, "probe -> in place (unchanged)", cs_slot, f); return addr; }
+        if (h == e->hash) { e->mode = RS_PLACE; e->copy = e->pristine = e->gpu_seq = 0; rs_sync_cs_copy(); rs_log(e, "probe -> in place (unchanged)", cs_slot, f); return addr; }
         e->mode = RS_COPY;
         rs_log(e, "probe -> copy (the CPU rewrote it)", cs_slot, f);
         break;
@@ -3993,7 +4037,7 @@ static void snap_note_cs_store(void) {
 // Redirect vertex/index reads that reference a compute-output range currently isolated in a snapshot copy.
 static uint64_t snap_guest_addr(uint64_t addr, uint64_t size, bool *snapped) {
     *snapped = false;
-    if (!snap_on() || !nrs || !addr || !size) return addr;
+    if (!nrs_cs_copy || !snap_on() || !addr || !size) return addr;
     const RangeState *best = NULL;
     for (int i = 0; i < nrs; i++) {
         const RangeState *e = &rs_tab[i];
@@ -4257,9 +4301,10 @@ static void gmem_window_get(uint64_t *lo, uint64_t *len) {
     pthread_once(&once, gmem_window_init);
     uint64_t w = gmem_window;
     if (w && w < (1ull << 30) && !ENV("LARECOMP_VK_GMEM_WINDOW") && kernel_heap_size()) w = 1ull << 30;
-    if (!w || !gwin()->phys || gwin_max <= w) { *lo = 0; *len = gwin_max; return; }
-    *lo = (gwin_max - w) & ~0xFFFFFull;
-    *len = gwin_max - *lo;
+    uint64_t end = gwin()->phys && snap_on() ? snap_ring_end() : gwin_max;
+    if (!w || !gwin()->phys || end <= w) { *lo = 0; *len = end; return; }
+    *lo = (end - w) & ~0xFFFFFull;
+    *len = end - *lo;
 }
 
 // Host memory [host, host + size) as a buffer (VK_EXT_external_memory_host; page-aligned). The allocation's result:
@@ -4631,11 +4676,18 @@ void backend_guest_heap_prepare(void) {
 
 static uint64_t gmem_tried;  // heap size the import was last attempted for (gmem_info imports / re-imports)
 
+static uint64_t gmem_want_end(void) {
+    uint64_t want = (gwin_want() + 0xFFFF) & ~0xFFFFull;
+    uint64_t ring = snap_ring_end();
+    uint64_t cap = ring > gwin_max ? ring : gwin_max;
+    if (ring > want) want = ring;
+    return want > cap ? cap : want;
+}
+
 static VkDescriptorBufferInfo gmem_info(void) {
     static int off = -1;
     if (off < 0) off = ENV("LARECOMP_VK_NO_GMEM") != NULL || !g_vk.host_import || gc_lazy;  // (lazy: chunks instead)
-    uint64_t want = (gwin_want() + 0xFFFF) & ~0xFFFFull;
-    if (want > gwin_max) want = gwin_max;
+    uint64_t want = gmem_want_end();
     uint64_t wlo, wlen;
     gmem_window_get(&wlo, &wlen);
     if (!gmem_window) wlo = 0;
@@ -6043,7 +6095,8 @@ static bool guest_direct(int kind, uint64_t addr, uint64_t size, VkBuffer *buf, 
         *off = o - ((uint64_t)k << gc_shift);
         return true;
     }
-    if (addr + size > gwin_base + gmem_lo + gmem_size && gwin_want() != gmem_tried) { gmem_tried = gwin_want(); gmem_info(); }
+    uint64_t want = gmem_want_end();
+    if (addr + size > gwin_base + gmem_lo + gmem_size && want != gmem_tried) { gmem_tried = want; gmem_info(); }
     if (!snapped && gmem_lo && xm_lookup(addr, size, buf, off)) { stat_vtx_cached += size; return true; }  // (the mirror needs no import)
     if (!GM_IN(addr, size)) return false;
     if (!snapped && vcache_lookup(addr, size, buf, off)) { stat_vtx_cached += size; return true; }
@@ -6899,7 +6952,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     if (gc_shift && cp->si->uses_gmem) gmem_chunk_bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, GMEM_CHUNK_SET(STAGE_COMPUTE), 1u << STAGE_COMPUTE);
     rec_CmdDispatch(cb, gx, gy, gz);
     if (cp->si->uses_gmem_map && cp->si->uses_gmem_store) gfast_finish(cb);
-    if (cp->si->uses_gmem_store) { vc_mark_sbufs(5); snap_note_cs_store(); }
+    if (cp->si->uses_gmem_store) { vc_mark_sbufs(5); snap_note_cs_store(); gfx_fill_invalid(); }
     stat_dispatches++;
 }
 
