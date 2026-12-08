@@ -97,16 +97,35 @@ def _pla_proj_aspect(gen, a):
 
 
 def _pla_const_dt_sec(gen, a):
-    """Replace hardcoded 1/30.0f (0x3d088889) fixed-step loads with dynamic frame delta-time."""
+    """Replace hardcoded ±1/30.0f (0x3d088889 / 0xbd088889) fixed-step loads with dynamic frame delta-time."""
     w_prev = struct.unpack_from('<I', gen.nso.image, a - 4 - gen.base)[0]
     w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
     reg = w & 0x1f
-    assert (w_prev & 0xffffffe0) == 0x52911120, (hex(a - 4), hex(w_prev))  # mov wR, #0x8889
-    assert (w & 0xffffffe0) == 0x72a7a100, (hex(a), hex(w))                 # movk wR, #0x3d08, lsl #16
+    assert (w_prev & 0xffffffe0) == 0x52911120, (hex(a - 4), hex(w_prev))       # mov wR, #0x8889
+    assert (w & 0xffffffe0) in (0x72a7a100, 0x72b7a100), (hex(a), hex(w))        # movk wR, #0x3d08 / #0xbd08, lsl #16
     assert (w_prev & 0x1f) == reg, (hex(a), hex(w_prev), hex(w))
+    neg_xor = ' ^ 0x80000000u' if (w & 0xffffffe0) == 0x72b7a100 else ''
     return (f'{{ extern uint32_t rt_pla_dt_bits(void); '
-            f'c->x[{reg}] = (uint64_t)rt_pla_dt_bits(); }}'
-            f'  /* {a:#x}: movk w{reg}, #0x3d08, lsl #16 -> dynamic dt */')
+            f'c->x[{reg}] = (uint64_t)(rt_pla_dt_bits(){neg_xor}); }}'
+            f'  /* {a:#x}: movk w{reg}, #{0xbd08 if neg_xor else 0x3d08:#x}, lsl #16 -> dynamic dt */')
+
+
+def _pla_vfx_dt_fcvt(gen, a):
+    """Convert gfl::vfx::System::Update d0 (dt_ns / 16666666.0) to float s1 without integer truncation."""
+    w_prev = struct.unpack_from('<I', gen.nso.image, a - 4 - gen.base)[0]
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w_prev == 0x1e611800, hex(w_prev)  # fdiv d0, d0, d1
+    assert w == 0x1e780008, hex(w)            # fcvtzs w8, d0
+    return ('{ double d_; memcpy(&d_, &c->v[0], 8); float f_ = (float)d_; '
+            'c->v[1] = 0; memcpy(&c->v[1], &f_, 4); }'
+            f'  /* {a:#x}: gfl::vfx::System::Update continuous dt_ns / 16.67ms in s1 */')
+
+
+def _pla_vfx_skip_scvtf(gen, a):
+    """Skip scvtf s1, w8 in gfl::vfx::System::Update since _pla_vfx_dt_fcvt already populated s1."""
+    w = struct.unpack_from('<I', gen.nso.image, a - gen.base)[0]
+    assert w == 0x1e220101, hex(w)  # scvtf s1, w8
+    return f'(void)0;  /* {a:#x}: scvtf s1, w8 skipped (fractional dt already in s1) */'
 
 
 def _pla_inv_dt_reg(gen, a):
@@ -191,6 +210,9 @@ _PLA_FIXED_DT_SITES = (
     0x7001a17f40,  # Character deceleration integration
     0x7001a19108,  # Character blend/IK step
     0x7001a196c8,  # Character blend/IK step
+    0x7001b47f60,  # Weather wetness fade-out [0] -= WeatherScale * dt (-1/30f)
+    0x7001b47f98,  # Weather dirt fade-out [x19, #0x250] -= WeatherScale * dt (-1/30f)
+    0x7001b47fd0,  # Weather snow fade-out [x19, #0x254] -= WeatherScale * dt (-1/30f)
     0x7001b48a4c,  # Weather timer [x19, #0x254] += WeatherScale * dt
     0x7001b48a98,  # Weather timer [x19, #0x24c] += WeatherScale * dt
     0x7001b49008,  # Weather timer [x19, #0x24c] += WeatherScale * dt
@@ -284,6 +306,8 @@ def pla_patches(build):
             0x7001e21dd8: _pla_inv_dt_freg,
             0x700254a8f0: _pla_inv_dt_freg,
             0x70025543dc: _pla_inv_dt_freg,
+            0x7002b90040: _pla_vfx_dt_fcvt,
+            0x7002b90048: _pla_vfx_skip_scvtf,
         }
         for a in _PLA_FIXED_DT_SITES:
             p[a] = _pla_const_dt_sec

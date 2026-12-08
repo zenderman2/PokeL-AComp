@@ -3559,7 +3559,7 @@ static VkSpan rscale_dedupe(int sg, const float rs[66][4], int nt) {
 #define SNAP_HALF (8ull << 20)
 #define SNAP_RING (2 * SNAP_HALF)
 enum { RS_PROBE, RS_COPY, RS_PLACE };
-typedef struct { uint64_t addr, size, copy, pristine, hash, frame; uint32_t gen, level, wgen; uint8_t mode; bool cs_bound, draw_bound; } RangeState;  // (wgen: watch_check; pristine: rs_copy_make)
+typedef struct { uint64_t addr, size, copy, pristine, hash, frame, gpu_seq; uint32_t gen, level, wgen; uint8_t mode; bool cs_bound, draw_bound; } RangeState;  // (wgen: watch_check; pristine: rs_copy_make)
 static RangeState rs_tab[512];
 static uint64_t rs_store_frame[512];  // (watch: the frame of the previous CPU write seen on a range's own pages)
 static int nrs;
@@ -3686,6 +3686,10 @@ static uint64_t rs_copy_make(RangeState *e, uint64_t h) {
     const uint8_t *src = (const uint8_t *)(uintptr_t)e->addr;
     memcpy(dst, src, e->size);
     if (keep && old && old_p) {
+        if (e->gpu_seq && e->gpu_seq > vk_completed_seq() && e->gpu_seq <= renderer_issued_seq()) {
+            wait_why = "compute snapshot remake";
+            vk_wait_seq(e->gpu_seq);
+        }
         const uint8_t *oc = (const uint8_t *)(uintptr_t)old, *op = (const uint8_t *)(uintptr_t)old_p;
         uint64_t kept = 0;
         for (uint64_t i = 0; i < e->size; i++) if (oc[i] != op[i] && src[i] == op[i]) { dst[i] = oc[i]; kept++; }
@@ -3972,6 +3976,33 @@ static void snap_apply(int stage, uint32_t read_mask) {
     }
     if (stage == 5)
         for (int i = 0; i < 16; i++) gw_note("compute storage", st.sbuf[5][i].addr, st.sbuf[5][i].size, st.program ? st.program->stages[5].code_addr : 0);
+}
+
+// Record which RS_COPY entries a storing compute dispatch just targeted so a future rs_copy_make waits for GPU completion.
+static void snap_note_cs_store(void) {
+    if (!sb_eff_on || !nrs) return;
+    uint64_t seq = vk_pending_seq();
+    for (int i = 0; i < 16; i++) {
+        uint64_t eff = sb_eff[5][i].addr;
+        if (!eff || eff == st.sbuf[5][i].addr) continue;
+        for (int k = 0; k < nrs; k++)
+            if (rs_tab[k].cs_bound && rs_tab[k].copy == eff) rs_tab[k].gpu_seq = seq;
+    }
+}
+
+// Redirect vertex/index reads that reference a compute-output range currently isolated in a snapshot copy.
+static uint64_t snap_guest_addr(uint64_t addr, uint64_t size, bool *snapped) {
+    *snapped = false;
+    if (!snap_on() || !nrs || !addr || !size) return addr;
+    const RangeState *best = NULL;
+    for (int i = 0; i < nrs; i++) {
+        const RangeState *e = &rs_tab[i];
+        if (!e->cs_bound || e->mode != RS_COPY || !e->copy) continue;
+        if (addr >= e->addr && addr + size <= e->addr + e->size && (!best || e->frame >= best->frame)) best = e;
+    }
+    if (!best) return addr;
+    *snapped = true;
+    return best->copy + (addr - best->addr);
 }
 
 // The driver constants of a graphics stage (cbuf 0, size bytes): zero but for the stage's storage buffer table at
@@ -5414,9 +5445,10 @@ static void gfast_prepare(VkCommandBuffer cb) {
     gfast_n = m;
     gfast_gen++;
     gfast_back_n = 0;
+    uint64_t top = gc_lazy ? gmem_heap_size() : gmem_size;
     for (int i = 0; i < 16; i++) {  // each bound buffer's exact bytes, from wherever its merged range sits
-        uint64_t a = st.sbuf[5][i].addr, sz = st.sbuf[5][i].size;
-        if (!a || !sz || a < gwin_base || a - gwin_base + sz > gmem_size) continue;
+        uint64_t a = sbufs(5)[i].addr, sz = sbufs(5)[i].size;
+        if (!a || !sz || a < gwin_base || a - gwin_base + sz > top) continue;
         uint64_t h = a - gwin_base;
         for (int j = 0; j < m; j++)
             if (h >= cp[j].srcOffset && h + sz <= cp[j].srcOffset + cp[j].size) {
@@ -5999,21 +6031,23 @@ static bool guest_direct(int kind, uint64_t addr, uint64_t size, VkBuffer *buf, 
     if (copy < 0) copy = getenv("LARECOMP_VK_COPY_VERTICES") != NULL;
     if (copy || addr < gwin_base) return false;
     bind_note(kind, addr, size);
+    bool snapped = false;
+    addr = snap_guest_addr(addr, size, &snapped);
     if (gc_lazy) {
         uint64_t o = addr - HEAP_BASE;
         if (!size || o + size > HEAP_MAX) return false;
         int k = (int)(o >> gc_shift);
         if ((int)((o + size - 1) >> gc_shift) != k || !gmem_covers(o, size)) return false;  // (crossing chunks: copied)
-        if (vcache_lookup(addr, size, buf, off)) return true;
+        if (!snapped && vcache_lookup(addr, size, buf, off)) return true;
         *buf = gc[k].buf;
         *off = o - ((uint64_t)k << gc_shift);
         return true;
     }
     if (addr + size > gwin_base + gmem_lo + gmem_size && gwin_want() != gmem_tried) { gmem_tried = gwin_want(); gmem_info(); }
-    if (gmem_lo && xm_lookup(addr, size, buf, off)) { stat_vtx_cached += size; return true; }  // (the mirror needs no import)
+    if (!snapped && gmem_lo && xm_lookup(addr, size, buf, off)) { stat_vtx_cached += size; return true; }  // (the mirror needs no import)
     if (!GM_IN(addr, size)) return false;
-    if (vcache_lookup(addr, size, buf, off)) { stat_vtx_cached += size; return true; }
-    if (kind == 0 && xm_lookup(addr, size, buf, off)) { stat_vtx_cached += size; return true; }
+    if (!snapped && vcache_lookup(addr, size, buf, off)) { stat_vtx_cached += size; return true; }
+    if (!snapped && kind == 0 && xm_lookup(addr, size, buf, off)) { stat_vtx_cached += size; return true; }
     stat_vtx_host += size;
     *buf = gmem_buf;
     *off = GM_OFF(addr);
@@ -6865,7 +6899,7 @@ static void dispatch_compute(uint32_t gx, uint32_t gy, uint32_t gz) {
     if (gc_shift && cp->si->uses_gmem) gmem_chunk_bind(cb, VK_PIPELINE_BIND_POINT_COMPUTE, cp->p.layout, GMEM_CHUNK_SET(STAGE_COMPUTE), 1u << STAGE_COMPUTE);
     rec_CmdDispatch(cb, gx, gy, gz);
     if (cp->si->uses_gmem_map && cp->si->uses_gmem_store) gfast_finish(cb);
-    if (cp->si->uses_gmem_store) vc_mark_sbufs(5);
+    if (cp->si->uses_gmem_store) { vc_mark_sbufs(5); snap_note_cs_store(); }
     stat_dispatches++;
 }
 
