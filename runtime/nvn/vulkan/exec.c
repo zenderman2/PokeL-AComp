@@ -3707,8 +3707,9 @@ static uint64_t ring_take(uint64_t need) {
 // what it was copied from right behind it, and a remake merges: a byte the GPU changed (copy != pristine) that the
 // CPU didn't (original == pristine) keeps the GPU's value; everything else is the original's, the CPU's write winning
 // where both changed (its write is the later one, as in place). Draw-only copies have no GPU state and no image.
-// A copy of e's range in the ring: its guest address, or 0 when none can be made now
-static uint64_t rs_copy_make(RangeState *e, uint64_t h) {
+// A copy of e's range in the ring: its guest address, or 0 when none can be made now. `merge` is how many bytes of the
+// old copy to merge from (the entry's extent before a growth remake; the callers' e->size otherwise).
+static uint64_t rs_copy_make(RangeState *e, uint64_t h, uint64_t merge) {
     bool keep = e->cs_bound;
     uint64_t old = e->copy, old_p = e->pristine;
     uint64_t at = ring_take((e->size * (keep ? 2 : 1) + 255) & ~255ull);
@@ -3723,7 +3724,8 @@ static uint64_t rs_copy_make(RangeState *e, uint64_t h) {
         }
         const uint8_t *oc = (const uint8_t *)(uintptr_t)old, *op = (const uint8_t *)(uintptr_t)old_p;
         uint64_t kept = 0;
-        for (uint64_t i = 0; i < e->size; i++) if (oc[i] != op[i] && src[i] == op[i]) { dst[i] = oc[i]; kept++; }
+        if (merge > e->size) merge = e->size;
+        for (uint64_t i = 0; i < merge; i++) if (oc[i] != op[i] && src[i] == op[i]) { dst[i] = oc[i]; kept++; }
         if (kept) {
             static int n;
             extern uint64_t renderer_exec_frame(void);
@@ -3842,6 +3844,12 @@ static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
     // GPU state with it (one dark frame per list buffer, see rs_copy_make). Its slot is free again at once: reused only
     // after the half is left and taken again (the wait in ring_take), as a remade copy's old slot.
     if (!cs_slot && (pf & 0x13) == 0x12 && size <= 65536) {
+        if (nrs_cs_copy)  // (a compute output the snapshot copy already holds: the fresh copy below would miss its bytes)
+            for (int i = 0; i < nrs; i++) {
+                const RangeState *o = &rs_tab[i];
+                if (o->cs_bound && o->mode == RS_COPY && o->copy && o->addr <= addr && addr + size <= o->addr + o->size)
+                    return o->copy + (addr - o->addr);
+            }
         uint64_t at = ring_take((size + 255) & ~255ull);
         if (!at) return addr;
         memcpy((void *)(uintptr_t)at, (const void *)(uintptr_t)addr, size);
@@ -3849,10 +3857,23 @@ static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
         stat_snap_copies++;
         return at;
     }
+    // One entry per buffer (the base address), not one per (addr, size) bind: the game binds its stream buffers with the
+    // used size, which grows every few frames, and a dispatch and the draws that read its output bind different sizes of
+    // one buffer. Split entries made the draws' copies straight from the original while the dispatch wrote its own copy -
+    // the GPU's output never reached them (the weather droplets frozen in place). The entry grows over the union here and
+    // in snap_guest_addr, and remakes keep the GPU's writes (the merge in rs_copy_make), so every reader of the buffer
+    // sees one current copy.
     RangeState *e = NULL;
-    for (int i = 0; i < nrs; i++) if (rs_tab[i].addr == addr && rs_tab[i].size == size) { e = &rs_tab[i]; break; }
+    for (int i = 0; i < nrs; i++) if (rs_tab[i].addr == addr) { e = &rs_tab[i]; break; }
     uint64_t c;
     if (!e) {
+        // (a bind inside a buffer a compute dispatch's snapshot copy already covers: that copy holds the GPU's output,
+        // the bind sees it; the enclosing entry's own binds keep it current)
+        for (int i = 0; i < nrs; i++) {
+            const RangeState *o = &rs_tab[i];
+            if (o->cs_bound && o->mode == RS_COPY && o->copy && o->addr <= addr && addr + size <= o->addr + o->size)
+                return o->copy + (addr - o->addr);
+        }
         int k = nrs;
         bool evicted_cs_copy = false;
         if (nrs == 512) {  // table full: the entry bound longest ago makes room (never the whole table at once)
@@ -3876,7 +3897,7 @@ static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
         }
         // the probe frame (or the first copy): every binder this frame takes this copy (frame == f below); a probe's
         // decision is at the next frame's use, when a CPU rewrite can have happened
-        c = rs_copy_make(e, range_hash(addr, size));
+        c = rs_copy_make(e, range_hash(addr, size), e->size);
         if (!c) {  // (no copy possible now: the entry is dropped - not probed yet - and the range is created again next time)
             rs_log(e, "no copy now (the ring's other half is still in flight): in place this once", cs_slot, f);
             if (k != --nrs) { rs_tab[k] = rs_tab[nrs]; rs_store_frame[k] = rs_store_frame[nrs]; }  // (an evicted slot: the last entry moves in)
@@ -3888,16 +3909,36 @@ static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
     }
     if (cs_slot) { if (!e->cs_bound) { e->cs_bound = true; if (e->mode == RS_COPY) rs_sync_cs_copy(); } }
     else e->draw_bound = true;
+    if (size > e->size) {  // (a bigger bind: the copy grows over the union, the GPU's writes in the old copy kept)
+        uint64_t old_size = e->size;
+        e->size = size;
+        e->hash = range_hash(addr, size);
+        if (e->mode != RS_PLACE && e->copy) {
+            e->frame = f;
+            c = rs_copy_make(e, e->hash, old_size);
+            if (c) return c;
+            e->size = old_size, e->hash = range_hash(addr, old_size);  // (no room in the ring now: as it was)
+            return addr;  // (in place this once - the short copy would not cover the bind)
+        }
+        e->frame = f;  // (RS_PLACE: the original is the data, only the watched extent grew)
+    }
+    if (e->size > size) size = e->size;  // (a smaller bind: the entry's extent governs the hash and the remakes)
+    if (e->mode == RS_COPY && e->cs_bound && e->copy && !e->pristine) {
+        // (a draw made this copy before any dispatch bound it: without an image of what it was made from, the GPU's
+        // writes into it could not survive a remake - one is made now, before the first dispatch writes it)
+        c = rs_copy_make(e, e->hash, e->size);
+        if (c) { e->frame = f; return c; }
+    }
     if (e->frame == f) {  // (bound again this frame)
         if (e->mode == RS_PLACE && cs_slot) return addr;
         if (!cs_slot && e->mode != RS_COPY) {  // (a draw's storage read of a range probed / settled in place this frame: copied for good)
             e->mode = RS_COPY;
             rs_log(e, "-> copy (a draw's storage read)", cs_slot, f);
-            c = rs_copy_make(e, range_hash(addr, size));
+            c = rs_copy_make(e, range_hash(addr, size), e->size);
             return c ? c : addr;
         }
         if (e->copy) return e->copy;
-        c = rs_copy_make(e, e->hash);
+        c = rs_copy_make(e, e->hash, e->size);
         return c ? c : addr;
     }
     // probe again on a new level or after 10 s unused - only the hash fallback's in-place ranges: a copied range stays
@@ -3908,7 +3949,7 @@ static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
     if (!cs_slot && e->mode != RS_COPY) {  // a draw reads it as storage: copied for good (see above)
         e->mode = RS_COPY;
         rs_log(e, "-> copy (a draw's storage read)", cs_slot, f);
-        c = rs_copy_make(e, range_hash(addr, size));
+        c = rs_copy_make(e, range_hash(addr, size), e->size);
         return c ? c : addr;
     }
     if (e->mode == RS_PLACE && e->cs_bound && watch_on()) {  // (tracked: the OS's dirty bits decide, no hash)
@@ -3919,7 +3960,7 @@ static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
         if (!rs_store_frame[k] || f - rs_store_frame[k] > 8) { rs_store_frame[k] = f; return addr; }
         e->mode = RS_COPY;
         rs_log(e, "-> copy (CPU writes keep coming on its own pages)", cs_slot, f);
-        c = rs_copy_make(e, range_hash(addr, size));
+        c = rs_copy_make(e, range_hash(addr, size), e->size);
         return c ? c : addr;
     }
     if (e->mode == RS_PLACE && !again && e->cs_bound) return addr;
@@ -3927,7 +3968,7 @@ static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
     if (again && !e->draw_bound) {  // (a draw-read range stays a copy across levels)
         e->mode = RS_PROBE;
         rs_log(e, "probe again (level / unused)", cs_slot, f);
-        c = rs_copy_make(e, h);
+        c = rs_copy_make(e, h, e->size);
         return c ? c : addr;
     }
     switch (e->mode) {
@@ -3945,7 +3986,7 @@ static uint64_t snap_storage(uint64_t addr, uint64_t size, bool cs_slot) {
         if (h == e->hash && e->copy) return e->copy;  // unchanged: the copy (maybe GPU-written: its state) is current
         break;
     }
-    c = rs_copy_make(e, h);
+    c = rs_copy_make(e, h, e->size);
     return c ? c : addr;
 }
 
@@ -4034,19 +4075,38 @@ static void snap_note_cs_store(void) {
     }
 }
 
-// Redirect vertex/index reads that reference a compute-output range currently isolated in a snapshot copy.
+// Redirect vertex/index reads that reference a compute-output range currently isolated in a snapshot copy. A read that
+// starts inside a copied range but runs past its end (the stream grew since the dispatch bound a smaller size) grows the
+// copy over the union first: un-extended, the read fell back to the original, which never receives the dispatch's writes
+// - the weather droplets frozen in place. The storage table of the draw being translated is patched up, its sets were
+// built from it before this runs.
 static uint64_t snap_guest_addr(uint64_t addr, uint64_t size, bool *snapped) {
     *snapped = false;
     if (!nrs_cs_copy || !snap_on() || !addr || !size) return addr;
-    const RangeState *best = NULL;
+    RangeState *best = NULL, *ext = NULL;  // (best: holds the whole read; ext: holds its start, the read runs past it)
     for (int i = 0; i < nrs; i++) {
-        const RangeState *e = &rs_tab[i];
+        RangeState *e = &rs_tab[i];
         if (!e->cs_bound || e->mode != RS_COPY || !e->copy) continue;
-        if (addr >= e->addr && addr + size <= e->addr + e->size && (!best || e->frame >= best->frame)) best = e;
+        if (addr < e->addr || addr >= e->addr + e->size) continue;
+        if (addr + size <= e->addr + e->size) { if (!best || e->frame >= best->frame) best = e; }
+        else if (!ext || e->frame >= ext->frame) ext = e;
     }
-    if (!best) return addr;
+    if (best) { *snapped = true; return best->copy + (addr - best->addr); }
+    if (!ext) return addr;
+    uint64_t need = addr + size - ext->addr;
+    if (need > SNAP_HALF / 2) return addr;
+    extern uint64_t renderer_exec_frame(void);
+    uint64_t old_size = ext->size, old_copy = ext->copy;
+    ext->size = need;
+    ext->frame = renderer_exec_frame();
+    uint64_t c = rs_copy_make(ext, range_hash(ext->addr, need), old_size);
+    if (!c) { ext->size = old_size; return addr; }  // (no room in the ring now: the original, as before)
+    if (sb_eff_on)  // (the draw's storage slots that bind the old copy read the grown one - its bytes include it)
+        for (int s = 0; s < 6; s++)
+            for (int i = 0; i < 16; i++)
+                if (sb_eff[s][i].addr == old_copy) sb_eff[s][i].addr = c;
     *snapped = true;
-    return best->copy + (addr - best->addr);
+    return c + (addr - ext->addr);
 }
 
 // The driver constants of a graphics stage (cbuf 0, size bytes): zero but for the stage's storage buffer table at
